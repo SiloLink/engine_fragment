@@ -34537,27 +34537,32 @@ class VirtualMaterialController {
     this.transferMaterialData(materialDefinitions);
     return ids;
   }
-  getItemsMaterialDefinition(model, indices, localIds) {
+  getItemsMaterialDefinition(model, indices, _localIds) {
     const result = [];
     const meshes = model.meshes();
     if (!meshes) return [];
+    const wanted = new Set(indices);
     const map = /* @__PURE__ */ new Map();
-    for (const [index, itemIndex] of indices.entries()) {
-      const sample = meshes.samples(itemIndex);
+    for (let i = 0; i < meshes.samplesLength(); i++) {
+      const sample = meshes.samples(i);
       if (!sample) continue;
+      const itemIndex = sample.item();
+      if (!wanted.has(itemIndex)) continue;
+      const localId = model.localIds(meshes.meshesItems(itemIndex));
+      if (localId === null) continue;
       const materialIndex = sample.material();
       let materialItems = map.get(materialIndex);
       if (!materialItems) {
         materialItems = /* @__PURE__ */ new Set();
         map.set(materialIndex, materialItems);
       }
-      materialItems.add(localIds[index]);
+      materialItems.add(localId);
     }
-    for (const [materialIndex, localIds2] of map.entries()) {
+    for (const [materialIndex, localIds] of map.entries()) {
       const material = meshes.materials(materialIndex);
       if (!material) continue;
       const definition = ParserHelper.parseMaterial(material);
-      result.push({ localIds: [...localIds2], definition });
+      result.push({ localIds: [...localIds], definition });
     }
     return result;
   }
