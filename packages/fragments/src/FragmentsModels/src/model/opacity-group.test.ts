@@ -8,6 +8,8 @@ import { MeshManager } from "./mesh-manager";
 import { VirtualFragmentsModel } from "../virtual-model/virtual-fragments-model";
 import { MaterialDefinition, ObjectClass, CurrentLod } from "./model-types";
 import { LODGeometry, LODMesh, LodMaterial } from "../lod";
+import { LodHelper } from "../lod/lod-helper";
+import { getOpacityGroupFade } from "./opacity-group";
 
 async function fixture() {
   const meshes = new MeshManager(() => {});
@@ -98,6 +100,92 @@ describe("live opacity groups", () => {
       worker.properties.getItemIdsFromLocalIds([ids[0]])[0],
     );
     expect(worker.materials.shouldUseOptimizedLayout(0, highlight)).toBe(false);
+  });
+
+  test("reports materials only while their group fades them", async () => {
+    const { model, meshes, ids, definition } = await fixture();
+    const group = await model.createOpacityGroup(ids, {
+      opacity: 0.02,
+      relative: true,
+    });
+    const id = definition(ids[0]).opacityGroup!;
+    const frame = meshes.materials.get(base(1, id), request);
+    const glass = meshes.materials.get(base(0.2, id), request);
+    const unfaded = meshes.materials.get(
+      { ...base(0.2, id), opacityGroup: undefined },
+      request,
+    );
+    const fades = () => [frame, glass].map(getOpacityGroupFade);
+    expect(fades()).toEqual(["all", "all"]);
+    expect(getOpacityGroupFade(unfaded)).toBe("none");
+    await group.setOpacity(1);
+    expect(fades()).toEqual(["none", "none"]);
+    expect(glass.transparent).toBe(true);
+    await group.setOpacity(0.5);
+    expect(fades()).toEqual(["all", "all"]);
+    await group.dispose();
+    expect(fades()).toEqual(["none", "none"]);
+  });
+
+  test("reports LOD tiles that draw faded and unfaded items together", async () => {
+    const { model, meshes, ids, definition } = await fixture();
+    const group = await model.createOpacityGroup([ids[0]], {
+      opacity: 0.02,
+      relative: true,
+    });
+    const id = definition(ids[0]).opacityGroup!;
+    meshes.materials.addDefinitions("lod", []);
+    const getProps = vi
+      .spyOn(meshes.materials, "getHighlightProps")
+      .mockReturnValue(base(1, id));
+    // Four lines per tile: 2 highlights them, 1 draws them unhighlighted and
+    // 0 hides them. Only the first two carry the group.
+    const tile = (filter: number[]) => {
+      const geometry = new LODGeometry();
+      LodHelper.setLodBuffer(geometry, new Float32Array(filter.length * 6));
+      geometry.setAttribute(
+        "itemFilter",
+        new THREE.InstancedBufferAttribute(new Uint8Array(filter), 1),
+      );
+      const material = new LodMaterial({ color: 0xffffff, opacity: 1 });
+      const mesh = new LODMesh(geometry, [material]);
+      meshes.lod.applyHighlight(mesh, {
+        modelId: "m",
+        material: 0,
+        tileData: {
+          highlightIds: [1],
+          highlightData: { position: [0], size: [4] },
+        },
+      });
+      return mesh;
+    };
+    const mixed = tile([2, 2, 1, 1]);
+    const faded = tile([2, 2, 0, 0]);
+    const fades = () =>
+      [mixed, faded].map((mesh) => getOpacityGroupFade(mesh.material[0]));
+    expect(fades()).toEqual(["some", "all"]);
+    // Lines at zero opacity are not drawn.
+    await group.setOpacity(0);
+    expect(fades()).toEqual(["none", "none"]);
+    await group.setOpacity(0.5);
+    expect(fades()).toEqual(["some", "all"]);
+    await group.setOpacity(1);
+    expect(fades()).toEqual(["none", "none"]);
+    await group.setOpacity(0.02);
+    // A tile update without highlights releases the group.
+    meshes.lod.processMesh(mixed, {
+      currentLod: CurrentLod.WIRES,
+      tileData: {
+        visibilityData: {
+          position: new Uint32Array([0]),
+          size: new Uint32Array([0xffffffff]),
+        },
+      },
+    });
+    expect(fades()).toEqual(["none", "all"]);
+    await group.dispose();
+    expect(fades()).toEqual(["none", "none"]);
+    getProps.mockRestore();
   });
 
   test("membership releases only still-owned opacity and keeps colors", async () => {

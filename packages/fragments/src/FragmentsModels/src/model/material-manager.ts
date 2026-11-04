@@ -11,7 +11,7 @@ import {
 import { CRC } from "../utils";
 import { LodMaterial } from "../lod";
 import { DataMap } from "../../../Utils";
-import type { OpacityGroupOptions } from "./opacity-group";
+import { setOpacityGroupFade, type OpacityGroupOptions } from "./opacity-group";
 import { MaterialUtils } from "../utils/geometry/material-utils";
 
 type LiveOpacityState = {
@@ -75,10 +75,7 @@ export class MaterialManager {
   }
 
   resolveOpacity(modelId: string, definition: MaterialDefinition) {
-    const group =
-      definition.opacityGroup === undefined
-        ? undefined
-        : this._opacityGroups.get(modelId)?.get(definition.opacityGroup);
+    const group = this.getOpacityGroup(modelId, definition);
     if (!group) return definition;
     const opacity = (group.relative ? definition.opacity : 1) * group.opacity;
     return {
@@ -86,6 +83,18 @@ export class MaterialManager {
       opacity,
       transparent: (group.relative && definition.transparent) || opacity < 1,
     };
+  }
+
+  /** Whether the definition's opacity group currently fades it below 1. */
+  isFaded(modelId: string, definition: MaterialDefinition) {
+    const group = this.getOpacityGroup(modelId, definition);
+    return group !== undefined && group.opacity < 1;
+  }
+
+  private getOpacityGroup(modelId: string, definition: MaterialDefinition) {
+    return definition.opacityGroup === undefined
+      ? undefined
+      : this._opacityGroups.get(modelId)?.get(definition.opacityGroup);
   }
 
   static resetColors(definitions: MaterialDefinition[]) {
@@ -368,6 +377,10 @@ export class MaterialManager {
         newMaterial.visible = effective.opacity > 0;
         newMaterial.depthWrite =
           effective.opacity > 0 && (data.depthWrite ?? true);
+        setOpacityGroupFade(
+          newMaterial,
+          effective.opacity > 0 && this.isFaded(modelId, data) ? "all" : "none",
+        );
         if (newMaterial instanceof LodMaterial)
           newMaterial.lodOpacity = effective.opacity;
       };

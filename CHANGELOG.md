@@ -15,6 +15,7 @@
 * Give each highlighted item of an LOD tile its own opacity next to its own color, instead of the first highlight's opacity for the whole tile.
 * Publish how a compacted SHELL tile packs its full index (`geometry.userData.compactRuns`). `getItemDrawChunks` positions address the full index, so a renderer drawing them on the tile's own index, such as an outline proxy, drew other items' triangles or nothing while the tile was compacted; it can now map them to the packed slots.
 * Dispose a model whose grids were built. `GridsManager.dispose()` read `geometry` from the top-level grid groups, which only hold axis groups, so it threw and the model's disposal rejected; it now releases the axis lines under them.
+* Report how much of what each material draws an opacity group currently fades (`getOpacityGroupFade(material)`: `"none"`, `"all"`, or `"some"` for an LOD tile that draws faded and unfaded items with one material). Faded surfaces keep writing depth so they occlude one another. three.js sorts translucent surfaces per tile, so a faded tile drawn first could hide an unfaded translucent surface behind it; a host can now draw faded materials last.
 
 ### ⚠ BREAKING CHANGES
 

@@ -3,6 +3,7 @@ import { LODGeometry, LODMesh } from "../lod";
 import { LodHelper } from "../lod/lod-helper";
 import { BIMMesh, CurrentLod, MaterialDefinition } from "./model-types";
 import { MaterialManager } from "./material-manager";
+import { setOpacityGroupFade, type OpacityGroupFade } from "./opacity-group";
 
 export class LODManager {
   private _materials: MaterialManager;
@@ -101,21 +102,27 @@ export class LODManager {
         baseVisible &&
         baseOpacity > 0 &&
         (this._baseTransparency.get(mesh) ?? baseOpacity < 1);
-      let visible = baseVisible && baseOpacity > 0;
+      // The tile's one material can draw faded and unfaded items together.
+      let unfaded = baseVisible && baseOpacity > 0;
+      let faded = false;
       for (let i = 0; i < definitions.length; ++i) {
         const definition = definitions[i];
         if (!definition) continue;
-        const effective =
-          definition.opacityGroup === undefined
-            ? definition
-            : this._materials.resolveOpacity(modelId, definition);
+        const grouped = definition.opacityGroup !== undefined;
+        const effective = grouped
+          ? this._materials.resolveOpacity(modelId, definition)
+          : definition;
         const first = Math.floor(highlightData.position[i] / 2);
         const end = Math.min(
           first + highlightData.size[i] / 2,
           attribute.count,
         );
         (attribute.array as Float32Array).fill(effective.opacity, first, end);
-        visible ||= effective.opacity > 0;
+        if (effective.opacity > 0) {
+          if (grouped && this._materials.isFaded(modelId, definition))
+            faded = true;
+          else unfaded = true;
+        }
         translucent ||=
           effective.opacity > 0 &&
           (effective.opacity < 1 || effective.transparent === true);
@@ -125,7 +132,10 @@ export class LODManager {
         material.transparent = translucent;
         material.needsUpdate = true;
       }
-      material.visible = visible;
+      material.visible = faded || unfaded;
+      let fade: OpacityGroupFade = "none";
+      if (faded) fade = unfaded ? "some" : "all";
+      setOpacityGroupFade(material, fade);
     };
     const unbind = [...groupIds].map((id) =>
       this._materials.bindOpacityGroup(modelId, id, apply),
@@ -151,6 +161,7 @@ export class LODManager {
       if (!request.tileData.highlightData) {
         this._opacityBindings.get(mesh)?.();
         mesh.material[0].visible = mesh.material[0].lodOpacity > 0;
+        setOpacityGroupFade(mesh.material[0], "none");
         const transparent =
           this._baseTransparency.get(mesh) ?? mesh.material[0].lodOpacity < 1;
         if (mesh.material[0].transparent !== transparent) {

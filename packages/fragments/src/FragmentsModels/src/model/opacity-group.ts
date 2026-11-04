@@ -1,5 +1,33 @@
+import type * as THREE from "three";
 import type { FragmentsModel } from "./fragments-model";
 import type { MaterialManager } from "./material-manager";
+
+const FADE = "opacityGroupFade";
+
+/**
+ * How much of what a material draws an opacity group currently fades, that
+ * is, draws at a group opacity below 1. A simplified (LOD) tile draws all its
+ * items with one material, so it can draw faded and unfaded items: `"some"`.
+ */
+export type OpacityGroupFade = "none" | "some" | "all";
+
+/**
+ * Faded surfaces keep writing depth so they occlude one another. A host can
+ * draw them after other translucent surfaces, which they would otherwise hide.
+ */
+export function getOpacityGroupFade(
+  material: THREE.Material,
+): OpacityGroupFade {
+  return material.userData[FADE] ?? "none";
+}
+
+/** @internal Set whenever a group's opacity applies to a material. */
+export function setOpacityGroupFade(
+  material: THREE.Material,
+  fade: OpacityGroupFade,
+) {
+  material.userData[FADE] = fade;
+}
 
 /** Options for a set of objects whose opacity can be adjusted without a view update. */
 export interface OpacityGroupOptions {
@@ -25,6 +53,10 @@ export function validateOpacity(opacity: number) {
  * An item's latest group assignment, setOpacity, resetOpacity or resetHighlight
  * owns its opacity. Disposing a group only resets items it still owns. A later
  * setItems call explicitly claims its new membership again.
+ *
+ * While the group's opacity is below 1, {@link getOpacityGroupFade} reports
+ * the materials that draw its items; it follows scalar changes and returns to
+ * `"none"` at 1 and on disposal.
  */
 export class OpacityGroup {
   private _disposed = false;
