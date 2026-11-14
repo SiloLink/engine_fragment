@@ -71,12 +71,30 @@ export class HighlightHelper {
     material: MaterialDefinition,
   ) {
     const itemIds = model.properties.getItemIdsFromLocalIds(items);
-    const materials: MaterialDefinition[] = [];
-    const highlightEvent = this.getCheckEvent(model, material, materials);
-    model.traverse(itemIds, highlightEvent);
-    const ids = model.materials.transfer(materials);
-    const createEvent = this.getCreateEvent(model, ids);
-    model.traverse(itemIds, createEvent);
+    // Items with the same previous highlight get the same definition, so it
+    // is merged and keyed once for all of them instead of once per item.
+    const definitions: MaterialDefinition[] = [];
+    const definitionByPast = new Map<number | undefined, number>();
+    const definitionAt: number[] = [];
+    model.traverse(itemIds, (itemId, position) => {
+      const past = model.itemConfig.getHighlight(itemId);
+      let definition = definitionByPast.get(past);
+      if (definition === undefined) {
+        definition = definitions.length;
+        definitions.push(
+          past === undefined
+            ? material
+            : this.getNewHighFromPast(model, past, material),
+        );
+        definitionByPast.set(past, definition);
+      }
+      definitionAt[position] = definition;
+    });
+    // Even an empty transfer tells the main thread which ids were reclaimed.
+    const ids = model.materials.transfer(definitions);
+    model.traverse(itemIds, (itemId, position) => {
+      model.itemConfig.setHighlight(itemId, ids[definitionAt[position]]);
+    });
     model.tiles.updateVirtualMeshes(itemIds);
   }
 
@@ -337,22 +355,6 @@ export class HighlightHelper {
     }
 
     return newHigh;
-  }
-
-  private getCheckEvent(
-    model: VirtualFragmentsModel,
-    highlightMaterial: MaterialDefinition,
-    materials: MaterialDefinition[],
-  ) {
-    return (itemId: number) => {
-      const past = model.itemConfig.getHighlight(itemId);
-      if (past !== undefined) {
-        const newHigh = this.getNewHighFromPast(model, past, highlightMaterial);
-        materials.push(newHigh);
-        return;
-      }
-      materials.push(highlightMaterial);
-    };
   }
 
   private getCreateEvent(model: VirtualFragmentsModel, ids: number[]) {

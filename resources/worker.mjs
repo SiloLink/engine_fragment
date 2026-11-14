@@ -38340,12 +38340,25 @@ class HighlightHelper {
   }
   highlight(model, items, material) {
     const itemIds = model.properties.getItemIdsFromLocalIds(items);
-    const materials = [];
-    const highlightEvent = this.getCheckEvent(model, material, materials);
-    model.traverse(itemIds, highlightEvent);
-    const ids = model.materials.transfer(materials);
-    const createEvent = this.getCreateEvent(model, ids);
-    model.traverse(itemIds, createEvent);
+    const definitions = [];
+    const definitionByPast = /* @__PURE__ */ new Map();
+    const definitionAt = [];
+    model.traverse(itemIds, (itemId, position) => {
+      const past = model.itemConfig.getHighlight(itemId);
+      let definition = definitionByPast.get(past);
+      if (definition === void 0) {
+        definition = definitions.length;
+        definitions.push(
+          past === void 0 ? material : this.getNewHighFromPast(model, past, material)
+        );
+        definitionByPast.set(past, definition);
+      }
+      definitionAt[position] = definition;
+    });
+    const ids = model.materials.transfer(definitions);
+    model.traverse(itemIds, (itemId, position) => {
+      model.itemConfig.setHighlight(itemId, ids[definitionAt[position]]);
+    });
     model.tiles.updateVirtualMeshes(itemIds);
   }
   hasEffectiveProperties(material) {
@@ -38538,17 +38551,6 @@ class HighlightHelper {
       }
     }
     return newHigh;
-  }
-  getCheckEvent(model, highlightMaterial, materials) {
-    return (itemId) => {
-      const past = model.itemConfig.getHighlight(itemId);
-      if (past !== void 0) {
-        const newHigh = this.getNewHighFromPast(model, past, highlightMaterial);
-        materials.push(newHigh);
-        return;
-      }
-      materials.push(highlightMaterial);
-    };
   }
   getCreateEvent(model, ids) {
     return (itemId, position) => {

@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import Pako from "pako";
@@ -117,5 +117,40 @@ describe("relative opacity", () => {
     expect(model.materials.isOpaque(0, fullId)).toBe(
       model.materials.isOpaque(0),
     );
+  });
+});
+
+describe("opacity group membership", () => {
+  test("each member keeps its own previous highlight, merged once per highlight", async () => {
+    const { mainMaterials, model, workerList } = await load();
+    model.setColor(undefined as any, { r: 1, g: 1, b: 1 } as any);
+    const localIds = model.getHighlightItemIds();
+    model.resetHighlight(undefined as any);
+    const third = Math.floor(localIds.length / 3);
+    expect(third).toBeGreaterThan(0);
+    const red = localIds.slice(0, third);
+    const blue = localIds.slice(third, 2 * third);
+    const plain = localIds.slice(2 * third);
+    model.setColor(red, { r: 1, g: 0, b: 0 } as any);
+    model.setColor(blue, { r: 0, g: 0, b: 1 } as any);
+
+    const transfer = vi.spyOn(model.materials, "transfer");
+    // A member listed twice is written like the others.
+    model.createOpacityGroup(1, [...localIds, red[0]], 0.3, true);
+    // One definition for each previous highlight: red, blue and none.
+    expect(transfer).toHaveBeenCalledOnce();
+    expect(transfer.mock.calls[0][0]).toHaveLength(3);
+
+    const [onRed, onBlue, onPlain] = model.getHighlight([
+      red[0],
+      blue[0],
+      plain[0],
+    ]);
+    expect(onRed).toMatchObject({ opacityGroup: 1, color: { r: 1, b: 0 } });
+    expect(onBlue).toMatchObject({ opacityGroup: 1, color: { r: 0, b: 1 } });
+    expect(onPlain.opacityGroup).toBe(1);
+    expect(onPlain.color).toBeUndefined();
+    // Both ends still name every highlight by the same id.
+    expect((mainMaterials as any)._definitions.get("m")).toEqual(workerList);
   });
 });
