@@ -253,7 +253,7 @@ export class ViewManager {
   private setFov(camera: THREE.PerspectiveCamera | THREE.OrthographicCamera) {
     this._updateFOVEvent = () => {
       if (camera instanceof THREE.PerspectiveCamera) {
-        return camera.fov;
+        return camera.getEffectiveFOV();
       }
       return undefined;
     };

@@ -394,6 +394,21 @@ describe("ViewManager.refreshView frustum transmission (issue #255)", () => {
     expect(PlanesUtils.collides(posXBox, consumed.planes, false)).toBe(true);
   });
 
+  test.each([0.5, 1, 4])(
+    "sends the effective perspective field of view for zoom %s",
+    async (zoom) => {
+      const { model, meshes, requests } = viewManagerHarness();
+      const manager = new ViewManager();
+      const camera = new THREE.PerspectiveCamera(60);
+      manager.useCamera(camera);
+      camera.zoom = zoom;
+
+      await manager.refreshView(model, meshes);
+
+      expect(requests[0].view.fov).toBeCloseTo(camera.getEffectiveFOV());
+    },
+  );
+
   test("sends a real camera frustum once useCamera is called", async () => {
     const { model, meshes, requests } = viewManagerHarness();
     const manager = new ViewManager();
