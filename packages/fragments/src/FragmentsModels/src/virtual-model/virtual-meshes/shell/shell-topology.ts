@@ -368,6 +368,10 @@ export class ShellTopology {
   private _pointDomain = 0;
   private readonly _highDegNormals = new Map<number, Float64Array>();
   private readonly _highDegBinMap = new Map<number, number>();
+  // Reusable scratch output for accumulateHighDegreeNormal (zero per-vertex allocation).
+  private _accumNx = 0;
+  private _accumNy = 0;
+  private _accumNz = 0;
 
   get hasHoles() {
     return this._hasHoles;
@@ -935,43 +939,10 @@ export class ShellTopology {
             }
           } else if (deg > 16) {
             useHash = true;
-            const packed = this.getHighDegreeNormals(pt, start, end);
-            let nx = 0;
-            let ny = 0;
-            let nz = 0;
-            let exactFallback = false;
-            for (let k = 0; k < packed.length; k += 7) {
-              const dot =
-                pnx * packed[k] + pny * packed[k + 1] + pnz * packed[k + 2];
-              const margin = packed[k + 6];
-              if (margin === 0) {
-                if (dot <= FACE_THRESHOLD) continue;
-              } else if (dot <= FACE_THRESHOLD - margin) {
-                continue;
-              } else if (dot <= FACE_THRESHOLD + margin) {
-                exactFallback = true;
-                break;
-              }
-              nx += packed[k + 3];
-              ny += packed[k + 4];
-              nz += packed[k + 5];
-            }
-            if (exactFallback) {
-              nx = 0;
-              ny = 0;
-              nz = 0;
-              const end3 = end * 3;
-              for (let k3 = start * 3; k3 < end3; k3 += 3) {
-                const fnx = adjNormals[k3];
-                const fny = adjNormals[k3 + 1];
-                const fnz = adjNormals[k3 + 2];
-                if (pnx * fnx + pny * fny + pnz * fnz > FACE_THRESHOLD) {
-                  nx += fnx;
-                  ny += fny;
-                  nz += fnz;
-                }
-              }
-            }
+            this.accumulateHighDegreeNormal(pt, start, end, pnx, pny, pnz);
+            const nx = this._accumNx;
+            const ny = this._accumNy;
+            const nz = this._accumNz;
             const inv = 1 / (Math.sqrt(nx * nx + ny * ny + nz * nz) || 1);
             qx = (nx * inv * normalizationValue) | 0;
             qy = (ny * inv * normalizationValue) | 0;
@@ -1131,40 +1102,10 @@ export class ShellTopology {
         ny = adjNormals[a3 + 1];
         nz = adjNormals[a3 + 2];
       } else if (deg > 16) {
-        const packed = this.getHighDegreeNormals(pt, start, end);
-        let exactFallback = false;
-        for (let k = 0; k < packed.length; k += 7) {
-          const dot =
-            pnx * packed[k] + pny * packed[k + 1] + pnz * packed[k + 2];
-          const margin = packed[k + 6];
-          if (margin === 0) {
-            if (dot <= FACE_THRESHOLD) continue;
-          } else if (dot <= FACE_THRESHOLD - margin) {
-            continue;
-          } else if (dot <= FACE_THRESHOLD + margin) {
-            exactFallback = true;
-            break;
-          }
-          nx += packed[k + 3];
-          ny += packed[k + 4];
-          nz += packed[k + 5];
-        }
-        if (exactFallback) {
-          nx = 0;
-          ny = 0;
-          nz = 0;
-          const end3 = end * 3;
-          for (let k3 = start * 3; k3 < end3; k3 += 3) {
-            const fnx = adjNormals[k3];
-            const fny = adjNormals[k3 + 1];
-            const fnz = adjNormals[k3 + 2];
-            if (pnx * fnx + pny * fny + pnz * fnz > FACE_THRESHOLD) {
-              nx += fnx;
-              ny += fny;
-              nz += fnz;
-            }
-          }
-        }
+        this.accumulateHighDegreeNormal(pt, start, end, pnx, pny, pnz);
+        nx = this._accumNx;
+        ny = this._accumNy;
+        nz = this._accumNz;
       } else {
         const end3 = end * 3;
         for (let k3 = start * 3; k3 < end3; k3 += 3) {
@@ -1191,6 +1132,63 @@ export class ShellTopology {
     }
 
     return vertexIds;
+  }
+
+  /**
+   * Accumulates the smooth normal vector for a high-degree vertex (`deg > 16`)
+   * using direction-binned face normals and falls back to an exact per-face
+   * scan whenever any bin's error margin straddles `FACE_THRESHOLD`.
+   * Writes the unnormalized sum into `_accumNx/_accumNy/_accumNz` to avoid
+   * per-vertex allocations in hot contour loops.
+   */
+  private accumulateHighDegreeNormal(
+    pt: number,
+    start: number,
+    end: number,
+    pnx: number,
+    pny: number,
+    pnz: number,
+  ): void {
+    const packed = this.getHighDegreeNormals(pt, start, end);
+    let nx = 0;
+    let ny = 0;
+    let nz = 0;
+    let exactFallback = false;
+    for (let k = 0; k < packed.length; k += 7) {
+      const dot = pnx * packed[k] + pny * packed[k + 1] + pnz * packed[k + 2];
+      const margin = packed[k + 6];
+      if (margin === 0) {
+        if (dot <= FACE_THRESHOLD) continue;
+      } else if (dot <= FACE_THRESHOLD - margin) {
+        continue;
+      } else if (dot <= FACE_THRESHOLD + margin) {
+        exactFallback = true;
+        break;
+      }
+      nx += packed[k + 3];
+      ny += packed[k + 4];
+      nz += packed[k + 5];
+    }
+    if (exactFallback) {
+      const adjNormals = this._adjNormals;
+      nx = 0;
+      ny = 0;
+      nz = 0;
+      const end3 = end * 3;
+      for (let k3 = start * 3; k3 < end3; k3 += 3) {
+        const fnx = adjNormals[k3];
+        const fny = adjNormals[k3 + 1];
+        const fnz = adjNormals[k3 + 2];
+        if (pnx * fnx + pny * fny + pnz * fnz > FACE_THRESHOLD) {
+          nx += fnx;
+          ny += fny;
+          nz += fnz;
+        }
+      }
+    }
+    this._accumNx = nx;
+    this._accumNy = ny;
+    this._accumNz = nz;
   }
 
   private getHighDegreeNormals(

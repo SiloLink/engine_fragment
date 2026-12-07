@@ -1,3 +1,5 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
 import * as THREE from "three";
 import pako from "pako";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -332,6 +334,260 @@ describe("Fast loading optimizations", () => {
     expect(thread.abortControllers.size).toBe(0);
   });
 
+  it("completes network load and triggers eviction when Cache.put rejects without consuming body under backpressure", async () => {
+    const smallFragPath = path.resolve(
+      __dirname,
+      "../../../../resources/frags/small_test.frag",
+    );
+    const smallFragBytes = new Uint8Array(fs.readFileSync(smallFragPath));
+    // small_test.frag (~70 KB) exceeds the 64 KiB cache stream high-water mark,
+    // so an unconsumed Cache.put body deterministically engages backpressure.
+    expect(smallFragBytes.byteLength).toBeGreaterThan(64 * 1024);
+
+    const chunkSize = 16 * 1024;
+    const chunks: Uint8Array[] = [];
+    for (let off = 0; off < smallFragBytes.byteLength; off += chunkSize) {
+      chunks.push(smallFragBytes.subarray(off, off + chunkSize));
+    }
+    expect(chunks.length).toBeGreaterThanOrEqual(5);
+
+    let pulledChunks = 0;
+    let resolveBackpressureReached!: () => void;
+    const backpressureReached = new Promise<void>((resolve) => {
+      resolveBackpressureReached = resolve;
+    });
+
+    const networkBody = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          if (pulledChunks >= chunks.length) {
+            controller.close();
+            return;
+          }
+          controller.enqueue(chunks[pulledChunks]);
+          pulledChunks += 1;
+          // 4 * 16 KiB === 64 KiB hits CACHE_STREAM_HIGH_WATER_MARK_BYTES.
+          if (pulledChunks === 4) {
+            resolveBackpressureReached();
+          }
+        },
+      },
+      { highWaterMark: 0 },
+    );
+
+    const deletedKeys: string[] = [];
+    const oldKey = "https://app.local/__silolink_cache__/v3/fragments/m:v1:old";
+    const cacheKey =
+      "https://app.local/__silolink_cache__/v3/fragments/m:v1:cur";
+    let resolvePutCalled!: () => void;
+    const putCalled = new Promise<void>((resolve) => {
+      resolvePutCalled = resolve;
+    });
+    let rejectPut!: (err: Error) => void;
+    let capturedCacheResponse: Response | null = null;
+
+    const fakeCache = {
+      match: vi.fn(async () => undefined),
+      put: vi.fn((_key: string, response: Response) => {
+        capturedCacheResponse = response;
+        resolvePutCalled();
+        // Deliberately do NOT consume response.body before rejecting.
+        return new Promise<void>((_resolve, reject) => {
+          rejectPut = reject;
+        });
+      }),
+      keys: vi.fn(async () => [{ url: oldKey } as Request]),
+      delete: vi.fn(async (req: string | Request) => {
+        deletedKeys.push(typeof req === "string" ? req : req.url);
+        return true;
+      }),
+    };
+    vi.stubGlobal("caches", { open: vi.fn(async () => fakeCache) });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(networkBody, { status: 200 })),
+    );
+
+    const thread = createFakeThread();
+    new ThreadModelCreator(thread as any);
+
+    const input: any = {
+      modelId: "cache-quota-recover",
+      source: {
+        url: "https://storage.local/small_test.frag",
+        expectedByteLength: smallFragBytes.byteLength,
+        cacheName: "silolink-test-cache",
+        cacheKeyUrl: cacheKey,
+        cacheVersionPrefixUrl:
+          "https://app.local/__silolink_cache__/v3/fragments/m:v1:",
+        cacheMode: "default",
+      },
+    };
+
+    let loadSettled = false;
+    const loadPromise = thread.actions[
+      MultiThreadingRequestClass.CREATE_MODEL
+    ](input).finally(() => {
+      loadSettled = true;
+    });
+
+    await Promise.all([putCalled, backpressureReached]);
+    // Give the stream loop a chance to advance if backpressure were NOT active.
+    await new Promise((r) => setTimeout(r, 20));
+    expect(pulledChunks).toBe(4);
+    expect(loadSettled).toBe(false);
+    expect(capturedCacheResponse?.bodyUsed).toBe(false);
+
+    // Reject Cache.put with QuotaExceededError without cancelling response.body.
+    const quotaError = Object.assign(new Error("Storage quota exceeded"), {
+      name: "QuotaExceededError",
+    });
+    rejectPut(quotaError);
+
+    await loadPromise;
+    const model = thread.list.get("cache-quota-recover")!;
+    disposals.push(() => model.dispose());
+
+    expect(pulledChunks).toBe(chunks.length);
+    expect(input.cacheStatus).toBe("network");
+    expect(model.getLocalIds().length).toBeGreaterThan(0);
+    expect(thread.loading.size).toBe(0);
+    expect(thread.abortControllers.size).toBe(0);
+
+    // Best-effort quota eviction should have cleaned the superseded entry.
+    await new Promise((r) => setTimeout(r, 15));
+    expect(deletedKeys).toContain(oldKey);
+  });
+
+  it("aborts promptly with LoadAbortedError and cleans state when ABORT_MODEL arrives while cache write is blocked", async () => {
+    const smallFragPath = path.resolve(
+      __dirname,
+      "../../../../resources/frags/small_test.frag",
+    );
+    const smallFragBytes = new Uint8Array(fs.readFileSync(smallFragPath));
+
+    const chunkSize = 16 * 1024;
+    const chunks: Uint8Array[] = [];
+    for (let off = 0; off < smallFragBytes.byteLength; off += chunkSize) {
+      chunks.push(smallFragBytes.subarray(off, off + chunkSize));
+    }
+
+    let pulledChunks = 0;
+    let resolveBackpressureReached!: () => void;
+    const backpressureReached = new Promise<void>((resolve) => {
+      resolveBackpressureReached = resolve;
+    });
+
+    const networkBody = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          if (pulledChunks >= chunks.length) {
+            controller.close();
+            return;
+          }
+          controller.enqueue(chunks[pulledChunks]);
+          pulledChunks += 1;
+          if (pulledChunks === 4) {
+            resolveBackpressureReached();
+          }
+        },
+      },
+      { highWaterMark: 0 },
+    );
+
+    let resolvePutCalled!: () => void;
+    const putCalled = new Promise<void>((resolve) => {
+      resolvePutCalled = resolve;
+    });
+    let capturedCacheResponse: Response | null = null;
+
+    const fakeCache = {
+      match: vi.fn(async () => undefined),
+      put: vi.fn((_key: string, response: Response) => {
+        capturedCacheResponse = response;
+        resolvePutCalled();
+        // Simulates a stalled Cache.put that neither consumes body nor settles.
+        return new Promise<void>(() => {});
+      }),
+      keys: vi.fn(async () => []),
+      delete: vi.fn(async () => true),
+    };
+    vi.stubGlobal("caches", { open: vi.fn(async () => fakeCache) });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(networkBody, { status: 200 })),
+    );
+
+    const thread = createFakeThread();
+    new ThreadModelCreator(thread as any);
+    new ThreadModelAborter(thread as any);
+
+    let loadSettled = false;
+    const loadPromise = thread.actions[MultiThreadingRequestClass.CREATE_MODEL](
+      {
+        modelId: "abort-while-cache-blocked",
+        source: {
+          url: "https://storage.local/small_test.frag",
+          expectedByteLength: smallFragBytes.byteLength,
+          cacheName: "silolink-test-cache",
+          cacheKeyUrl:
+            "https://app.local/__silolink_cache__/v3/fragments/m:v1:hang",
+          cacheMode: "default",
+        },
+      },
+    ).finally(() => {
+      loadSettled = true;
+    });
+
+    await Promise.all([putCalled, backpressureReached]);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(pulledChunks).toBe(4);
+    expect(loadSettled).toBe(false);
+    expect(thread.loading.has("abort-while-cache-blocked")).toBe(true);
+
+    const abortStartedAt = performance.now();
+    await thread.actions[MultiThreadingRequestClass.ABORT_MODEL]({
+      modelId: "abort-while-cache-blocked",
+    });
+
+    await expect(loadPromise).rejects.toBeInstanceOf(LoadAbortedError);
+    expect(performance.now() - abortStartedAt).toBeLessThan(1_000);
+    expect(thread.loading.size).toBe(0);
+    expect(thread.aborting.size).toBe(0);
+    expect(thread.abortControllers.size).toBe(0);
+    expect(thread.list.has("abort-while-cache-blocked")).toBe(false);
+
+    // The unconsumed cache stream should also be errored rather than left open.
+    await expect(capturedCacheResponse!.arrayBuffer()).rejects.toThrow();
+  });
+
+  it("sorts samples in descending dimension order while preserving sample index order on ties", async () => {
+    const smallFragPath = path.resolve(
+      __dirname,
+      "../../../../resources/frags/small_test.frag",
+    );
+    const raw = pako.inflate(new Uint8Array(fs.readFileSync(smallFragPath)));
+    const model = new VirtualFragmentsModel("sort-check", raw, undefined as any);
+    disposals.push(() => model.dispose());
+    await model.setupData();
+
+    const sorted: Int32Array = (model.tiles as any)._samplesDimensions;
+    const dims: Float32Array = model.boxes.dimensionsArray;
+
+    expect(sorted.length).toBeGreaterThan(10);
+    let sawTie = false;
+    for (let i = 1; i < sorted.length; i++) {
+      const prev = sorted[i - 1];
+      const curr = sorted[i];
+      expect(dims[prev]).toBeGreaterThanOrEqual(dims[curr]);
+      if (dims[prev] === dims[curr]) {
+        sawTie = true;
+        expect(prev).toBeLessThan(curr);
+      }
+    }
+    expect(sawTie).toBe(true);
+  });
+
   it("deduplicates hashed vertices cleanly after reset and bucket growth over prior direct slots", () => {
     const indexer = new ShellVertexIndexer();
 
@@ -425,6 +681,19 @@ describe("Fast loading optimizations", () => {
       addTiltedTriangle(points, profiles, faceIds, pair[0]);
       addTiltedTriangle(points, profiles, faceIds, pair[1]);
 
+      // Also attach a hole contour touching point 0 on a separate 0-deg outer profile
+      // so both indexOuterRangeInto and indexContour exercise accumulateHighDegreeNormal.
+      const holeOuterP0 = points.length;
+      points.push([10, 0, 0], [10, -1, 0], [11, 0, 0]);
+      const holeProfileId = profiles.size;
+      profiles.set(holeProfileId, [holeOuterP0, holeOuterP0 + 1, holeOuterP0 + 2]);
+      faceIds.push(1);
+      const holeAux1 = points.length;
+      points.push([0.1, 0, 0], [0, 0.1, 0]);
+      const holes = new Map<number, number[][]>([
+        [holeProfileId, [[0, holeAux1, holeAux1 + 1]]],
+      ]);
+
       const empty = EditUtils.newModel({ raw: true });
       const core = EditUtils.getModelFromBuffer(empty, true);
       const { model: bytes } = EditUtils.edit(
@@ -434,12 +703,12 @@ describe("Fast loading optimizations", () => {
             type: EditRequestType.CREATE_REPRESENTATION,
             localId: 1,
             data: {
-              bbox: [-2, -2, -2, 2, 2, 2],
+              bbox: [-2, -2, -2, 12, 2, 2],
               representationClass: RepresentationClass.SHELL,
               geometry: {
                 points,
                 profiles,
-                holes: new Map(),
+                holes,
                 bigProfiles: new Map(),
                 bigHoles: new Map(),
                 type: ShellType.NONE,
@@ -459,10 +728,12 @@ describe("Fast loading optimizations", () => {
       topology.setup(schemaShell);
       const profile0 = topology.get(0, indexer, true);
       const v0 = profile0.outer.vertexIds![0];
+      const holeProfile = topology.get(holeProfileId, indexer, true);
+      const vHole0 = holeProfile.holes[0].vertexIds![0];
 
       // Brute-force reference over exact Float32 triangle normals:
-      // only profile 0 (0 deg) and the 22.499 deg face exceed cos(pi/8).
-      const allDegs = [0, ...Array(16).fill(60), pair[0], pair[1]];
+      // profile 0 (0 deg), holeProfile (0 deg via hole), and the 22.499 deg face exceed cos(pi/8).
+      const allDegs = [0, ...Array(16).fill(60), pair[0], pair[1], 0];
       let rx = 0;
       let ry = 0;
       let rz = 0;
@@ -492,13 +763,15 @@ describe("Fast loading optimizations", () => {
       const expectedQy = (ry * rInv * normalizationValue) | 0;
       const expectedQz = (rz * rInv * normalizationValue) | 0;
 
-      // Verify exact match AND verify the naive whole-bin bug would have differed!
-      expect(indexer.normalX[v0]).toBe(expectedQx);
-      expect(indexer.normalY[v0]).toBe(expectedQy);
-      expect(indexer.normalZ[v0]).toBe(expectedQz);
+      // Verify exact match on both outer contour and hole contour!
+      for (const v of [v0, vHole0]) {
+        expect(indexer.normalX[v]).toBe(expectedQx);
+        expect(indexer.normalY[v]).toBe(expectedQy);
+        expect(indexer.normalZ[v]).toBe(expectedQz);
+      }
       expect(expectedQx).toBeGreaterThan(0); // proves 22.499 deg WAS included
-      // If 22.501 deg had ALSO been included, normalX would be ~8100 instead of ~6300.
-      expect(indexer.normalX[v0]).toBeLessThan(7000);
+      // If 22.501 deg had ALSO been included, normalX would be ~7500+ instead of ~4300.
+      expect(indexer.normalX[v0]).toBeLessThan(6000);
     }
   });
 });

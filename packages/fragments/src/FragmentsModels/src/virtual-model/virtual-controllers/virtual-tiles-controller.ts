@@ -719,91 +719,9 @@ export class VirtualTilesController {
       indices[i] = i;
     }
     if (count <= 1) return;
-    // In-place iterative introsort-style quicksort over typed arrays avoids
-    // crossing the JS/C++ boundary on every comparison in TypedArray.sort.
-    const stack = new Int32Array(128);
-    let sp = 0;
-    stack[sp++] = 0;
-    stack[sp++] = count - 1;
-    while (sp > 0) {
-      const right = stack[--sp];
-      const left = stack[--sp];
-      if (right - left <= 24) {
-        for (let i = left + 1; i <= right; i++) {
-          const key = indices[i];
-          const keyDim = dims[key];
-          let j = i - 1;
-          while (j >= left) {
-            const cur = indices[j];
-            const curDim = dims[cur];
-            if (curDim > keyDim || (curDim === keyDim && cur < key)) break;
-            indices[j + 1] = cur;
-            j--;
-          }
-          indices[j + 1] = key;
-        }
-        continue;
-      }
-      // Median-of-three pivot
-      const mid = (left + right) >>> 1;
-      const a = indices[left];
-      const b = indices[mid];
-      const c = indices[right];
-      const da = dims[a];
-      const db = dims[b];
-      const dc = dims[c];
-      let pivotIdx = mid;
-      if (
-        (da > db || (da === db && a < b)) !==
-        (da > dc || (da === dc && a < c))
-      ) {
-        pivotIdx = left;
-      } else if (
-        (dc > db || (dc === db && c < b)) !==
-        (dc > da || (dc === da && c < a))
-      ) {
-        pivotIdx = right;
-      }
-      const pivot = indices[pivotIdx];
-      const pivotDim = dims[pivot];
-      indices[pivotIdx] = indices[right];
-      indices[right] = pivot;
-
-      let store = left;
-      for (let i = left; i < right; i++) {
-        const cur = indices[i];
-        const curDim = dims[cur];
-        if (curDim > pivotDim || (curDim === pivotDim && cur < pivot)) {
-          indices[i] = indices[store];
-          indices[store] = cur;
-          store++;
-        }
-      }
-      indices[right] = indices[store];
-      indices[store] = pivot;
-
-      const leftSize = store - 1 - left;
-      const rightSize = right - (store + 1);
-      if (leftSize > rightSize) {
-        if (leftSize > 0) {
-          stack[sp++] = left;
-          stack[sp++] = store - 1;
-        }
-        if (rightSize > 0) {
-          stack[sp++] = store + 1;
-          stack[sp++] = right;
-        }
-      } else {
-        if (rightSize > 0) {
-          stack[sp++] = store + 1;
-          stack[sp++] = right;
-        }
-        if (leftSize > 0) {
-          stack[sp++] = left;
-          stack[sp++] = store - 1;
-        }
-      }
-    }
+    // TypedArray.prototype.sort is stable (ES2019+), preserving ascending
+    // sample index order for equal dimensions while reading flat dims directly.
+    indices.sort((a, b) => dims[b] - dims[a]);
   }
 
   private setupViewPlanes() {

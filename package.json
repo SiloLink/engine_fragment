@@ -13,6 +13,7 @@
     "build": "yarn copy-readme && yarn build-examples && yarn build-core",
     "copy-readme": "node resources/readme-copier.mjs",
     "test": "yarn workspace @thatopen/fragments test",
+    "bench-shell": "npx tsx ./packages/fragments/benchmarks/shell-school-benchmark.ts",
     "format": "prettier --write .",
     "publish-repo": "yarn workspace @thatopen/fragments publish-repo",
     "reset-release-please": "git commit --allow-empty -m \"chore: release 2.0.0\" -m \"Release-As: 2.0.0\""

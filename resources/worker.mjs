@@ -26936,6 +26936,10 @@ class ShellTopology {
   _pointDomain = 0;
   _highDegNormals = /* @__PURE__ */ new Map();
   _highDegBinMap = /* @__PURE__ */ new Map();
+  // Reusable scratch output for accumulateHighDegreeNormal (zero per-vertex allocation).
+  _accumNx = 0;
+  _accumNy = 0;
+  _accumNz = 0;
   get hasHoles() {
     return this._hasHoles;
   }
@@ -27436,42 +27440,10 @@ class ShellTopology {
             }
           } else if (deg > 16) {
             useHash = true;
-            const packed = this.getHighDegreeNormals(pt, start, end);
-            let nx = 0;
-            let ny = 0;
-            let nz = 0;
-            let exactFallback = false;
-            for (let k = 0; k < packed.length; k += 7) {
-              const dot = pnx * packed[k] + pny * packed[k + 1] + pnz * packed[k + 2];
-              const margin = packed[k + 6];
-              if (margin === 0) {
-                if (dot <= FACE_THRESHOLD) continue;
-              } else if (dot <= FACE_THRESHOLD - margin) {
-                continue;
-              } else if (dot <= FACE_THRESHOLD + margin) {
-                exactFallback = true;
-                break;
-              }
-              nx += packed[k + 3];
-              ny += packed[k + 4];
-              nz += packed[k + 5];
-            }
-            if (exactFallback) {
-              nx = 0;
-              ny = 0;
-              nz = 0;
-              const end3 = end * 3;
-              for (let k3 = start * 3; k3 < end3; k3 += 3) {
-                const fnx = adjNormals[k3];
-                const fny = adjNormals[k3 + 1];
-                const fnz = adjNormals[k3 + 2];
-                if (pnx * fnx + pny * fny + pnz * fnz > FACE_THRESHOLD) {
-                  nx += fnx;
-                  ny += fny;
-                  nz += fnz;
-                }
-              }
-            }
+            this.accumulateHighDegreeNormal(pt, start, end, pnx, pny, pnz);
+            const nx = this._accumNx;
+            const ny = this._accumNy;
+            const nz = this._accumNz;
             const inv = 1 / (Math.sqrt(nx * nx + ny * ny + nz * nz) || 1);
             qx = nx * inv * normalizationValue | 0;
             qy = ny * inv * normalizationValue | 0;
@@ -27614,39 +27586,10 @@ class ShellTopology {
         ny = adjNormals[a3 + 1];
         nz = adjNormals[a3 + 2];
       } else if (deg > 16) {
-        const packed = this.getHighDegreeNormals(pt, start, end);
-        let exactFallback = false;
-        for (let k = 0; k < packed.length; k += 7) {
-          const dot = pnx * packed[k] + pny * packed[k + 1] + pnz * packed[k + 2];
-          const margin = packed[k + 6];
-          if (margin === 0) {
-            if (dot <= FACE_THRESHOLD) continue;
-          } else if (dot <= FACE_THRESHOLD - margin) {
-            continue;
-          } else if (dot <= FACE_THRESHOLD + margin) {
-            exactFallback = true;
-            break;
-          }
-          nx += packed[k + 3];
-          ny += packed[k + 4];
-          nz += packed[k + 5];
-        }
-        if (exactFallback) {
-          nx = 0;
-          ny = 0;
-          nz = 0;
-          const end3 = end * 3;
-          for (let k3 = start * 3; k3 < end3; k3 += 3) {
-            const fnx = adjNormals[k3];
-            const fny = adjNormals[k3 + 1];
-            const fnz = adjNormals[k3 + 2];
-            if (pnx * fnx + pny * fny + pnz * fnz > FACE_THRESHOLD) {
-              nx += fnx;
-              ny += fny;
-              nz += fnz;
-            }
-          }
-        }
+        this.accumulateHighDegreeNormal(pt, start, end, pnx, pny, pnz);
+        nx = this._accumNx;
+        ny = this._accumNy;
+        nz = this._accumNz;
       } else {
         const end3 = end * 3;
         for (let k3 = start * 3; k3 < end3; k3 += 3) {
@@ -27667,6 +27610,55 @@ class ShellTopology {
       if (vertexIds) vertexIds[index] = vertexId;
     }
     return vertexIds;
+  }
+  /**
+   * Accumulates the smooth normal vector for a high-degree vertex (`deg > 16`)
+   * using direction-binned face normals and falls back to an exact per-face
+   * scan whenever any bin's error margin straddles `FACE_THRESHOLD`.
+   * Writes the unnormalized sum into `_accumNx/_accumNy/_accumNz` to avoid
+   * per-vertex allocations in hot contour loops.
+   */
+  accumulateHighDegreeNormal(pt, start, end, pnx, pny, pnz) {
+    const packed = this.getHighDegreeNormals(pt, start, end);
+    let nx = 0;
+    let ny = 0;
+    let nz = 0;
+    let exactFallback = false;
+    for (let k = 0; k < packed.length; k += 7) {
+      const dot = pnx * packed[k] + pny * packed[k + 1] + pnz * packed[k + 2];
+      const margin = packed[k + 6];
+      if (margin === 0) {
+        if (dot <= FACE_THRESHOLD) continue;
+      } else if (dot <= FACE_THRESHOLD - margin) {
+        continue;
+      } else if (dot <= FACE_THRESHOLD + margin) {
+        exactFallback = true;
+        break;
+      }
+      nx += packed[k + 3];
+      ny += packed[k + 4];
+      nz += packed[k + 5];
+    }
+    if (exactFallback) {
+      const adjNormals = this._adjNormals;
+      nx = 0;
+      ny = 0;
+      nz = 0;
+      const end3 = end * 3;
+      for (let k3 = start * 3; k3 < end3; k3 += 3) {
+        const fnx = adjNormals[k3];
+        const fny = adjNormals[k3 + 1];
+        const fnz = adjNormals[k3 + 2];
+        if (pnx * fnx + pny * fny + pnz * fnz > FACE_THRESHOLD) {
+          nx += fnx;
+          ny += fny;
+          nz += fnz;
+        }
+      }
+    }
+    this._accumNx = nx;
+    this._accumNy = ny;
+    this._accumNz = nz;
   }
   getHighDegreeNormals(pt, start, end) {
     let packed = this._highDegNormals.get(pt);
@@ -33451,80 +33443,7 @@ class VirtualTilesController {
       indices[i] = i;
     }
     if (count <= 1) return;
-    const stack = new Int32Array(128);
-    let sp = 0;
-    stack[sp++] = 0;
-    stack[sp++] = count - 1;
-    while (sp > 0) {
-      const right = stack[--sp];
-      const left = stack[--sp];
-      if (right - left <= 24) {
-        for (let i = left + 1; i <= right; i++) {
-          const key = indices[i];
-          const keyDim = dims[key];
-          let j = i - 1;
-          while (j >= left) {
-            const cur = indices[j];
-            const curDim = dims[cur];
-            if (curDim > keyDim || curDim === keyDim && cur < key) break;
-            indices[j + 1] = cur;
-            j--;
-          }
-          indices[j + 1] = key;
-        }
-        continue;
-      }
-      const mid = left + right >>> 1;
-      const a = indices[left];
-      const b = indices[mid];
-      const c = indices[right];
-      const da = dims[a];
-      const db = dims[b];
-      const dc = dims[c];
-      let pivotIdx = mid;
-      if ((da > db || da === db && a < b) !== (da > dc || da === dc && a < c)) {
-        pivotIdx = left;
-      } else if ((dc > db || dc === db && c < b) !== (dc > da || dc === da && c < a)) {
-        pivotIdx = right;
-      }
-      const pivot = indices[pivotIdx];
-      const pivotDim = dims[pivot];
-      indices[pivotIdx] = indices[right];
-      indices[right] = pivot;
-      let store = left;
-      for (let i = left; i < right; i++) {
-        const cur = indices[i];
-        const curDim = dims[cur];
-        if (curDim > pivotDim || curDim === pivotDim && cur < pivot) {
-          indices[i] = indices[store];
-          indices[store] = cur;
-          store++;
-        }
-      }
-      indices[right] = indices[store];
-      indices[store] = pivot;
-      const leftSize = store - 1 - left;
-      const rightSize = right - (store + 1);
-      if (leftSize > rightSize) {
-        if (leftSize > 0) {
-          stack[sp++] = left;
-          stack[sp++] = store - 1;
-        }
-        if (rightSize > 0) {
-          stack[sp++] = store + 1;
-          stack[sp++] = right;
-        }
-      } else {
-        if (rightSize > 0) {
-          stack[sp++] = store + 1;
-          stack[sp++] = right;
-        }
-        if (leftSize > 0) {
-          stack[sp++] = left;
-          stack[sp++] = store - 1;
-        }
-      }
-    }
+    indices.sort((a, b) => dims[b] - dims[a]);
   }
   setupViewPlanes() {
     this._virtualPlanes = [];
@@ -41218,8 +41137,158 @@ class VirtualFragmentsModel {
   }
 }
 const CACHE_OPERATION_TIMEOUT_MS = 5e3;
+const CACHE_STREAM_HIGH_WATER_MARK_BYTES = 64 * 1024;
 const DOWNLOAD_PROGRESS_INTERVAL_MS = 150;
 const LOAD_PROGRESS_MIN_INTERVAL_MS = 150;
+class BoundedCacheStream {
+  constructor(highWaterMarkBytes = CACHE_STREAM_HIGH_WATER_MARK_BYTES) {
+    this.highWaterMarkBytes = highWaterMarkBytes;
+    this.readable = new ReadableStream(
+      {
+        start: (controller) => {
+          this.controller = controller;
+        },
+        pull: (controller) => {
+          if (this.failed) return;
+          const next = this.queue.shift();
+          if (next) {
+            this.queuedBytes -= next.byteLength;
+            try {
+              controller.enqueue(next);
+            } catch (err2) {
+              this.fail(err2);
+              return;
+            }
+            this.maybeResolveDrain();
+            if (this.closed && this.queue.length === 0) {
+              this.closeController();
+            }
+            return;
+          }
+          if (this.closed) {
+            this.closeController();
+            return;
+          }
+          this.pullRequested = true;
+        },
+        cancel: () => {
+          this.fail();
+        }
+      },
+      { highWaterMark: 0 }
+    );
+  }
+  highWaterMarkBytes;
+  readable;
+  controller = null;
+  queue = [];
+  queuedBytes = 0;
+  pullRequested = false;
+  closed = false;
+  failed = false;
+  drainWaiter = null;
+  get isClosed() {
+    return this.closed;
+  }
+  get isFailed() {
+    return this.failed;
+  }
+  async write(chunk, signal) {
+    if (this.failed || this.closed || signal.aborted) return;
+    if (this.pullRequested && this.controller) {
+      this.pullRequested = false;
+      try {
+        this.controller.enqueue(chunk);
+        return;
+      } catch (err2) {
+        this.fail(err2);
+        return;
+      }
+    }
+    this.queue.push(chunk);
+    this.queuedBytes += chunk.byteLength;
+    while (!this.failed && !this.closed && !signal.aborted && this.queuedBytes >= this.highWaterMarkBytes) {
+      await this.waitForDrain(signal);
+    }
+  }
+  close() {
+    if (this.failed || this.closed) return;
+    this.closed = true;
+    this.resolveDrain();
+    if (this.queue.length === 0) {
+      this.closeController();
+    }
+  }
+  fail(reason) {
+    if (this.failed) return;
+    this.failed = true;
+    this.closed = true;
+    this.pullRequested = false;
+    this.queue.length = 0;
+    this.queuedBytes = 0;
+    this.resolveDrain();
+    if (this.controller) {
+      const ctrl = this.controller;
+      this.controller = null;
+      try {
+        ctrl.error(reason ?? new Error("Model artifact cache write aborted."));
+      } catch {
+      }
+    }
+  }
+  closeController() {
+    if (!this.controller) return;
+    const ctrl = this.controller;
+    this.controller = null;
+    try {
+      ctrl.close();
+    } catch {
+    }
+  }
+  maybeResolveDrain() {
+    if (this.queuedBytes < this.highWaterMarkBytes) {
+      this.resolveDrain();
+    }
+  }
+  resolveDrain() {
+    const waiter = this.drainWaiter;
+    if (!waiter) return;
+    this.drainWaiter = null;
+    waiter();
+  }
+  waitForDrain(signal) {
+    if (this.failed || this.closed || signal.aborted || this.queuedBytes < this.highWaterMarkBytes) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        if (this.drainWaiter === finish) {
+          this.drainWaiter = null;
+        }
+        clearTimeout(deadline);
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      };
+      const onAbort = () => {
+        this.fail(new DOMException("Aborted", "AbortError"));
+        finish();
+      };
+      const deadline = setTimeout(() => {
+        this.fail(new Error("Model artifact cache write timed out."));
+        finish();
+      }, CACHE_OPERATION_TIMEOUT_MS);
+      this.drainWaiter = finish;
+      if (signal.aborted) {
+        onAbort();
+      } else {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    });
+  }
+}
 function isQuotaExceededError(error2) {
   return typeof error2 === "object" && error2 !== null && "name" in error2 && error2.name === "QuotaExceededError";
 }
@@ -41433,11 +41502,29 @@ class ThreadModelCreator extends ThreadController {
       expectedByteLength,
       notify,
       throwIfAborted,
+      signal,
       emitDownloadProgress,
       cacheSink
     } = options;
     if (!response.body) {
-      const buffer = await response.arrayBuffer();
+      const buffer = await new Promise((resolve, reject) => {
+        const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+        response.arrayBuffer().then(
+          (buf) => {
+            signal.removeEventListener("abort", onAbort);
+            resolve(buf);
+          },
+          (err2) => {
+            signal.removeEventListener("abort", onAbort);
+            reject(err2);
+          }
+        );
+      });
       throwIfAborted();
       if (expectedByteLength !== void 0 && buffer.byteLength !== expectedByteLength) {
         throw new Error(
@@ -41450,10 +41537,25 @@ class ThreadModelCreator extends ThreadController {
         void this.persistBufferToCache(cacheSink, copy);
       }
       const bytes = new Uint8Array(buffer);
-      const isRaw2 = raw ?? isRawBuffer(bytes);
-      return isRaw2 ? bytes : this.inflateBytes(bytes);
+      const isRaw = raw ?? isRawBuffer(bytes);
+      return isRaw ? bytes : this.inflateBytes(bytes);
     }
     const reader = response.body.getReader();
+    let activeCacheStream = null;
+    let activeDsWriter = null;
+    const onSignalAbort = () => {
+      const abortError = new DOMException("Aborted", "AbortError");
+      activeCacheStream?.fail(abortError);
+      void reader.cancel(abortError).catch(() => void 0);
+      if (activeDsWriter) {
+        void activeDsWriter.abort(abortError).catch(() => void 0);
+      }
+    };
+    if (signal.aborted) {
+      onSignalAbort();
+    } else {
+      signal.addEventListener("abort", onSignalAbort, { once: true });
+    }
     const initialChunks = [];
     let initialBytes = 0;
     let loaded = 0;
@@ -41475,200 +41577,205 @@ class ThreadModelCreator extends ThreadController {
         );
       }
     };
-    let streamDone = false;
     try {
-      while (initialBytes < 2) {
-        const next = await reader.read();
-        throwIfAborted();
-        if (next.done) {
-          streamDone = true;
-          break;
-        }
-        const chunk = next.value;
-        if (!chunk || chunk.byteLength === 0) continue;
-        assertWithinLimit(chunk.byteLength);
-        initialChunks.push(chunk);
-        initialBytes += chunk.byteLength;
-        loaded += chunk.byteLength;
-        reportProgress();
-      }
-    } catch (error2) {
-      await reader.cancel().catch(() => void 0);
-      reader.releaseLock();
-      throw error2;
-    }
-    let isRaw;
-    if (raw !== void 0) {
-      isRaw = raw;
-    } else if (initialBytes < 2) {
-      isRaw = true;
-    } else if (initialChunks[0].byteLength >= 2) {
-      isRaw = isRawBuffer(initialChunks[0]);
-    } else {
-      const header = new Uint8Array(2);
-      header[0] = initialChunks[0][0];
-      header[1] = initialChunks[1][0];
-      isRaw = isRawBuffer(header);
-    }
-    let cacheWriter = null;
-    let cacheFailed = false;
-    if (cacheSink && typeof TransformStream !== "undefined") {
-      const cacheStream = new TransformStream();
-      cacheWriter = cacheStream.writable.getWriter();
-      void cacheSink.cache.put(
-        cacheSink.cacheKeyUrl,
-        new Response(cacheStream.readable, {
-          headers: { "Content-Type": "application/octet-stream" }
-        })
-      ).then(() => {
-        if (cacheSink.cacheVersionPrefixUrl) {
-          return cleanupSupersededKeys(
-            cacheSink.cache,
-            cacheSink.cacheKeyUrl,
-            cacheSink.cacheVersionPrefixUrl
-          );
-        }
-        return void 0;
-      }).catch((err2) => {
-        cacheFailed = true;
-        if (isQuotaExceededError(err2)) {
-          void evictCacheEntries(
-            cacheSink.cache,
-            cacheSink.cacheKeyUrl,
-            cacheSink.cacheVersionPrefixUrl
-          );
-        }
-      });
-    }
-    const writeCacheChunk = async (chunk) => {
-      if (!cacheWriter || cacheFailed) return;
+      let streamDone = false;
       try {
-        const writePromise = cacheWriter.write(chunk);
-        if (cacheWriter.desiredSize !== null && cacheWriter.desiredSize <= 0) {
-          await writePromise;
-        } else {
-          writePromise.catch(() => {
-            cacheFailed = true;
-          });
-        }
-      } catch {
-        cacheFailed = true;
-      }
-    };
-    const canStreamDecompress = !isRaw && typeof DecompressionStream !== "undefined" && typeof Response !== "undefined";
-    if (canStreamDecompress) {
-      const ds = new DecompressionStream("deflate");
-      const dsWriter = ds.writable.getWriter();
-      let inflateError = null;
-      const inflatedPromise = new Response(ds.readable).arrayBuffer().catch((err2) => {
-        inflateError = err2;
-        return null;
-      });
-      try {
-        for (const chunk of initialChunks) {
-          await dsWriter.write(chunk);
-          await writeCacheChunk(chunk);
-        }
-        while (!streamDone) {
+        while (initialBytes < 2) {
+          throwIfAborted();
           const next = await reader.read();
           throwIfAborted();
-          if (next.done) break;
+          if (next.done) {
+            streamDone = true;
+            break;
+          }
           const chunk = next.value;
           if (!chunk || chunk.byteLength === 0) continue;
           assertWithinLimit(chunk.byteLength);
+          initialChunks.push(chunk);
+          initialBytes += chunk.byteLength;
           loaded += chunk.byteLength;
           reportProgress();
-          await dsWriter.write(chunk);
-          await writeCacheChunk(chunk);
         }
-        if (expectedByteLength !== void 0 && loaded !== expectedByteLength) {
-          throw new Error(
-            `Downloaded Fragments artifact size mismatch: expected ${expectedByteLength} bytes, received ${loaded}.`
-          );
-        }
-        await dsWriter.close();
-        if (cacheWriter && !cacheFailed) {
-          void cacheWriter.close().catch(() => void 0);
-        }
-        const rawBuffer = await inflatedPromise;
-        if (inflateError !== null || !rawBuffer) {
-          throw inflateError ?? new Error("Fragments: failed to decompress remote model stream.");
-        }
-        return new Uint8Array(rawBuffer);
       } catch (error2) {
         await reader.cancel().catch(() => void 0);
-        await dsWriter.abort(error2).catch(() => void 0);
-        if (cacheWriter && !cacheFailed) {
-          void cacheWriter.abort(error2).catch(() => void 0);
-        }
-        await inflatedPromise;
         throw error2;
-      } finally {
-        reader.releaseLock();
       }
-    }
-    try {
-      let assembled;
-      if (expectedByteLength !== void 0) {
-        assembled = new Uint8Array(expectedByteLength);
-        let offset = 0;
-        for (const chunk of initialChunks) {
-          assembled.set(chunk, offset);
-          offset += chunk.byteLength;
-          await writeCacheChunk(chunk);
-        }
-        while (!streamDone) {
-          const next = await reader.read();
-          throwIfAborted();
-          if (next.done) break;
-          const chunk = next.value;
-          if (!chunk || chunk.byteLength === 0) continue;
-          assertWithinLimit(chunk.byteLength);
-          assembled.set(chunk, offset);
-          offset += chunk.byteLength;
-          loaded += chunk.byteLength;
-          reportProgress();
-          await writeCacheChunk(chunk);
-        }
-        if (loaded !== expectedByteLength) {
-          throw new Error(
-            `Downloaded Fragments artifact size mismatch: expected ${expectedByteLength} bytes, received ${loaded}.`
-          );
-        }
+      let isRaw;
+      if (raw !== void 0) {
+        isRaw = raw;
+      } else if (initialBytes < 2) {
+        isRaw = true;
+      } else if (initialChunks[0].byteLength >= 2) {
+        isRaw = isRawBuffer(initialChunks[0]);
       } else {
-        const chunks = [...initialChunks];
-        for (const chunk of initialChunks) {
-          await writeCacheChunk(chunk);
+        const header = new Uint8Array(2);
+        header[0] = initialChunks[0][0];
+        header[1] = initialChunks[1][0];
+        isRaw = isRawBuffer(header);
+      }
+      throwIfAborted();
+      if (cacheSink && typeof ReadableStream !== "undefined" && typeof Response !== "undefined") {
+        const cacheStream = new BoundedCacheStream();
+        activeCacheStream = cacheStream;
+        const handleCacheFailure = (err2) => {
+          cacheStream.fail(err2);
+          if (isQuotaExceededError(err2)) {
+            void evictCacheEntries(
+              cacheSink.cache,
+              cacheSink.cacheKeyUrl,
+              cacheSink.cacheVersionPrefixUrl
+            );
+          }
+        };
+        try {
+          void Promise.resolve(
+            cacheSink.cache.put(
+              cacheSink.cacheKeyUrl,
+              new Response(cacheStream.readable, {
+                headers: { "Content-Type": "application/octet-stream" }
+              })
+            )
+          ).then(() => {
+            if (!cacheStream.isClosed) {
+              cacheStream.fail();
+            }
+            if (cacheSink.cacheVersionPrefixUrl) {
+              return cleanupSupersededKeys(
+                cacheSink.cache,
+                cacheSink.cacheKeyUrl,
+                cacheSink.cacheVersionPrefixUrl
+              );
+            }
+            return void 0;
+          }).catch(handleCacheFailure);
+        } catch (err2) {
+          handleCacheFailure(err2);
         }
-        while (!streamDone) {
-          const next = await reader.read();
+      }
+      const writeCacheChunk = async (chunk) => {
+        if (!activeCacheStream || activeCacheStream.isFailed) return;
+        await activeCacheStream.write(chunk, signal);
+        throwIfAborted();
+      };
+      const canStreamDecompress = !isRaw && typeof DecompressionStream !== "undefined" && typeof Response !== "undefined";
+      if (canStreamDecompress) {
+        const ds = new DecompressionStream("deflate");
+        const dsWriter = ds.writable.getWriter();
+        activeDsWriter = dsWriter;
+        let inflateError = null;
+        const inflatedPromise = new Response(ds.readable).arrayBuffer().catch((err2) => {
+          inflateError = err2;
+          return null;
+        });
+        try {
+          for (const chunk of initialChunks) {
+            throwIfAborted();
+            await dsWriter.write(chunk);
+            await writeCacheChunk(chunk);
+          }
+          while (!streamDone) {
+            throwIfAborted();
+            const next = await reader.read();
+            throwIfAborted();
+            if (next.done) break;
+            const chunk = next.value;
+            if (!chunk || chunk.byteLength === 0) continue;
+            assertWithinLimit(chunk.byteLength);
+            loaded += chunk.byteLength;
+            reportProgress();
+            await dsWriter.write(chunk);
+            await writeCacheChunk(chunk);
+          }
           throwIfAborted();
-          if (next.done) break;
-          const chunk = next.value;
-          if (!chunk || chunk.byteLength === 0) continue;
-          chunks.push(chunk);
-          loaded += chunk.byteLength;
-          reportProgress();
-          await writeCacheChunk(chunk);
+          if (expectedByteLength !== void 0 && loaded !== expectedByteLength) {
+            throw new Error(
+              `Downloaded Fragments artifact size mismatch: expected ${expectedByteLength} bytes, received ${loaded}.`
+            );
+          }
+          await dsWriter.close();
+          activeCacheStream?.close();
+          const rawBuffer = await inflatedPromise;
+          throwIfAborted();
+          if (inflateError !== null || !rawBuffer) {
+            throw inflateError ?? new Error("Fragments: failed to decompress remote model stream.");
+          }
+          return new Uint8Array(rawBuffer);
+        } catch (error2) {
+          await reader.cancel().catch(() => void 0);
+          await dsWriter.abort(error2).catch(() => void 0);
+          activeCacheStream?.fail(error2);
+          await inflatedPromise;
+          throw error2;
+        } finally {
+          activeDsWriter = null;
         }
-        assembled = new Uint8Array(loaded);
-        let offset = 0;
-        for (const chunk of chunks) {
-          assembled.set(chunk, offset);
-          offset += chunk.byteLength;
+      }
+      try {
+        let assembled;
+        if (expectedByteLength !== void 0) {
+          assembled = new Uint8Array(expectedByteLength);
+          let offset = 0;
+          for (const chunk of initialChunks) {
+            throwIfAborted();
+            assembled.set(chunk, offset);
+            offset += chunk.byteLength;
+            await writeCacheChunk(chunk);
+          }
+          while (!streamDone) {
+            throwIfAborted();
+            const next = await reader.read();
+            throwIfAborted();
+            if (next.done) break;
+            const chunk = next.value;
+            if (!chunk || chunk.byteLength === 0) continue;
+            assertWithinLimit(chunk.byteLength);
+            assembled.set(chunk, offset);
+            offset += chunk.byteLength;
+            loaded += chunk.byteLength;
+            reportProgress();
+            await writeCacheChunk(chunk);
+          }
+          throwIfAborted();
+          if (loaded !== expectedByteLength) {
+            throw new Error(
+              `Downloaded Fragments artifact size mismatch: expected ${expectedByteLength} bytes, received ${loaded}.`
+            );
+          }
+        } else {
+          const chunks = [...initialChunks];
+          for (const chunk of initialChunks) {
+            throwIfAborted();
+            await writeCacheChunk(chunk);
+          }
+          while (!streamDone) {
+            throwIfAborted();
+            const next = await reader.read();
+            throwIfAborted();
+            if (next.done) break;
+            const chunk = next.value;
+            if (!chunk || chunk.byteLength === 0) continue;
+            chunks.push(chunk);
+            loaded += chunk.byteLength;
+            reportProgress();
+            await writeCacheChunk(chunk);
+          }
+          throwIfAborted();
+          assembled = new Uint8Array(loaded);
+          let offset = 0;
+          for (const chunk of chunks) {
+            assembled.set(chunk, offset);
+            offset += chunk.byteLength;
+          }
         }
+        activeCacheStream?.close();
+        return isRaw ? assembled : pako.inflate(assembled);
+      } catch (error2) {
+        await reader.cancel().catch(() => void 0);
+        activeCacheStream?.fail(error2);
+        throw error2;
       }
-      if (cacheWriter && !cacheFailed) {
-        void cacheWriter.close().catch(() => void 0);
-      }
-      return isRaw ? assembled : pako.inflate(assembled);
-    } catch (error2) {
-      await reader.cancel().catch(() => void 0);
-      if (cacheWriter && !cacheFailed) {
-        void cacheWriter.abort(error2).catch(() => void 0);
-      }
-      throw error2;
     } finally {
+      signal.removeEventListener("abort", onSignalAbort);
       reader.releaseLock();
     }
   }
