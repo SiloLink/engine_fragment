@@ -179,8 +179,11 @@ export class ShellUtils {
     const length = shell.pointsLength() * 3;
     const offset = data.__vector(shell.bb_pos + shellOffset);
     const rawBytes = data.bytes();
-    const rawBuffer = rawBytes.buffer;
-    return new Float32Array(rawBuffer, offset, length);
+    const byteOffset = rawBytes.byteOffset + offset;
+    if ((byteOffset & 3) === 0) {
+      return new Float32Array(rawBytes.buffer, byteOffset, length);
+    }
+    return this.getPoints(shell);
   }
 
   static getPointsShell(shell: Shell) {

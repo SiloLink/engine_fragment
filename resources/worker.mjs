@@ -26560,8 +26560,11 @@ class ShellUtils {
     const length = shell.pointsLength() * 3;
     const offset = data.__vector(shell.bb_pos + shellOffset);
     const rawBytes = data.bytes();
-    const rawBuffer = rawBytes.buffer;
-    return new Float32Array(rawBuffer, offset, length);
+    const byteOffset = rawBytes.byteOffset + offset;
+    if ((byteOffset & 3) === 0) {
+      return new Float32Array(rawBytes.buffer, byteOffset, length);
+    }
+    return this.getPoints(shell);
   }
   static getPointsShell(shell) {
     this._pointsByProfile.clear();
@@ -26685,6 +26688,7 @@ class ShellVertexIndexer {
   _pointHead = new Int32Array(256).fill(-1);
   _touchedPoints = new Int32Array(256);
   _touchedPointCount = 0;
+  _hashedCount = 0;
   _size = 0;
   get size() {
     return this._size;
@@ -26702,6 +26706,7 @@ class ShellVertexIndexer {
       pointHead[touchedPoints[i]] = -1;
     }
     this._touchedPointCount = 0;
+    this._hashedCount = 0;
     this._size = 0;
   }
   rollback(size) {
@@ -26713,6 +26718,7 @@ class ShellVertexIndexer {
       const b = bucketOf[index];
       if (b >= 0) {
         buckets[b] = next[index];
+        this._hashedCount--;
       } else {
         pointHead[-(b + 2)] = next[index];
       }
@@ -26806,7 +26812,9 @@ class ShellVertexIndexer {
     this.profileIds[index] = profileId;
     this.faceGroups[index] = faceGroup;
     this._size = index + 1;
-    if (this._size * 2 > this._buckets.length) {
+    this._hashedCount += 1;
+    this._bucketOf[index] = 0;
+    if (this._hashedCount * 2 > this._buckets.length) {
       this.growBuckets();
       return index;
     }
@@ -27432,14 +27440,37 @@ class ShellTopology {
             let nx = 0;
             let ny = 0;
             let nz = 0;
-            for (let k = 0; k < packed.length; k += 6) {
-              const rnx = packed[k];
-              const rny = packed[k + 1];
-              const rnz = packed[k + 2];
-              if (pnx * rnx + pny * rny + pnz * rnz <= FACE_THRESHOLD) continue;
+            let exactFallback = false;
+            for (let k = 0; k < packed.length; k += 7) {
+              const dot = pnx * packed[k] + pny * packed[k + 1] + pnz * packed[k + 2];
+              const margin = packed[k + 6];
+              if (margin === 0) {
+                if (dot <= FACE_THRESHOLD) continue;
+              } else if (dot <= FACE_THRESHOLD - margin) {
+                continue;
+              } else if (dot <= FACE_THRESHOLD + margin) {
+                exactFallback = true;
+                break;
+              }
               nx += packed[k + 3];
               ny += packed[k + 4];
               nz += packed[k + 5];
+            }
+            if (exactFallback) {
+              nx = 0;
+              ny = 0;
+              nz = 0;
+              const end3 = end * 3;
+              for (let k3 = start * 3; k3 < end3; k3 += 3) {
+                const fnx = adjNormals[k3];
+                const fny = adjNormals[k3 + 1];
+                const fnz = adjNormals[k3 + 2];
+                if (pnx * fnx + pny * fny + pnz * fnz > FACE_THRESHOLD) {
+                  nx += fnx;
+                  ny += fny;
+                  nz += fnz;
+                }
+              }
             }
             const inv = 1 / (Math.sqrt(nx * nx + ny * ny + nz * nz) || 1);
             qx = nx * inv * normalizationValue | 0;
@@ -27584,14 +27615,37 @@ class ShellTopology {
         nz = adjNormals[a3 + 2];
       } else if (deg > 16) {
         const packed = this.getHighDegreeNormals(pt, start, end);
-        for (let k = 0; k < packed.length; k += 6) {
-          const rnx = packed[k];
-          const rny = packed[k + 1];
-          const rnz = packed[k + 2];
-          if (pnx * rnx + pny * rny + pnz * rnz <= FACE_THRESHOLD) continue;
+        let exactFallback = false;
+        for (let k = 0; k < packed.length; k += 7) {
+          const dot = pnx * packed[k] + pny * packed[k + 1] + pnz * packed[k + 2];
+          const margin = packed[k + 6];
+          if (margin === 0) {
+            if (dot <= FACE_THRESHOLD) continue;
+          } else if (dot <= FACE_THRESHOLD - margin) {
+            continue;
+          } else if (dot <= FACE_THRESHOLD + margin) {
+            exactFallback = true;
+            break;
+          }
           nx += packed[k + 3];
           ny += packed[k + 4];
           nz += packed[k + 5];
+        }
+        if (exactFallback) {
+          nx = 0;
+          ny = 0;
+          nz = 0;
+          const end3 = end * 3;
+          for (let k3 = start * 3; k3 < end3; k3 += 3) {
+            const fnx = adjNormals[k3];
+            const fny = adjNormals[k3 + 1];
+            const fnz = adjNormals[k3 + 2];
+            if (pnx * fnx + pny * fny + pnz * fnz > FACE_THRESHOLD) {
+              nx += fnx;
+              ny += fny;
+              nz += fnz;
+            }
+          }
         }
       } else {
         const end3 = end * 3;
@@ -27632,17 +27686,28 @@ class ShellTopology {
       const key = bx * 16777216 + by * 4096 + bz;
       const existing = binMap.get(key);
       if (existing !== void 0) {
+        const dx = fnx - entries[existing];
+        const dy = fny - entries[existing + 1];
+        const dz = fnz - entries[existing + 2];
+        const distSq = dx * dx + dy * dy + dz * dz;
+        if (distSq > entries[existing + 6]) {
+          entries[existing + 6] = distSq;
+        }
         entries[existing + 3] += fnx;
         entries[existing + 4] += fny;
         entries[existing + 5] += fnz;
       } else {
         binMap.set(key, entries.length);
-        entries.push(fnx, fny, fnz, fnx, fny, fnz);
+        entries.push(fnx, fny, fnz, fnx, fny, fnz, 0);
       }
+    }
+    for (let k = 6; k < entries.length; k += 7) {
+      const maxDistSq = entries[k];
+      entries[k] = maxDistSq > 0 ? Math.sqrt(maxDistSq) * 1.0001 + 1e-6 : 0;
     }
     packed = Float64Array.from(entries);
     this._highDegNormals.set(pt, packed);
-    if (packed.length === 6) {
+    if (packed.length === 7) {
       const sx = packed[3];
       const sy = packed[4];
       const sz = packed[5];
