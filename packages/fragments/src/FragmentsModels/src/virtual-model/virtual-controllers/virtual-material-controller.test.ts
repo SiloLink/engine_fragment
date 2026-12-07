@@ -102,6 +102,100 @@ describe("preserved material definitions", () => {
   });
 });
 
+describe("a color on a fully transparent material", () => {
+  const painted = (extra: Partial<MaterialDefinition> = {}) =>
+    ({
+      color: new THREE.Color(0, 1, 0),
+      preserveOriginalMaterial: true,
+      _explicitProps: ["color"],
+      ...extra,
+    }) as MaterialDefinition;
+  const inGroup = painted({
+    opacityGroup: 1,
+    _explicitProps: [
+      "color",
+      "opacityGroup",
+      "opacity",
+      "opacityScale",
+      "transparent",
+    ],
+  } as Partial<MaterialDefinition>);
+
+  test("is drawn opaque, and only there", () => {
+    const { controller, renderer } = harness();
+    const [hidden, glass, solid] = controller.transfer([
+      original(0),
+      original(0.2),
+      original(1),
+    ]);
+    const [color] = controller.transfer([painted()]);
+    const props = (base: number) => {
+      const { opacity, transparent } = renderer.getHighlightProps(
+        color,
+        base,
+        "model",
+      )!;
+      return [opacity, transparent];
+    };
+    expect(props(hidden)).toEqual([1, false]);
+    expect(props(glass)).toEqual([0.2, true]);
+    expect(props(solid)).toEqual([1, false]);
+    // The tile split draws it with the opaque surfaces.
+    expect(controller.isOpaque(hidden, color)).toBe(true);
+    expect(controller.isOpaque(glass, color)).toBe(false);
+    // Unpainted, it stays as the model has it.
+    expect(controller.isOpaque(hidden)).toBe(false);
+  });
+
+  test("keeps an opacity stated with the color", () => {
+    const { controller, renderer } = harness();
+    const [hidden] = controller.transfer([original(0)]);
+    const [stated] = controller.transfer([
+      painted({
+        opacity: 0.3,
+        transparent: true,
+        _explicitProps: ["color", "opacity", "transparent"],
+      }),
+    ]);
+    expect(renderer.getHighlightProps(stated, hidden, "model")?.opacity).toBe(
+      0.3,
+    );
+  });
+
+  test("fades like an opaque surface, by a scale or a relative group", () => {
+    const { controller, renderer } = harness();
+    const [hidden] = controller.transfer([original(0)]);
+    const [scaled, grouped] = controller.transfer([
+      painted({
+        opacityScale: 0.5,
+        _explicitProps: ["color", "opacityScale", "opacity", "transparent"],
+      } as Partial<MaterialDefinition>),
+      inGroup,
+    ]);
+    expect(renderer.getHighlightProps(scaled, hidden, "model")).toMatchObject({
+      opacity: 0.5,
+      transparent: true,
+    });
+
+    controller.opacityGroups.set(1, { opacity: 1, relative: true });
+    renderer.createOpacityGroup("model", 1, { opacity: 1, relative: true });
+    const merged = renderer.getHighlightProps(grouped, hidden, "model")!;
+    expect(renderer.resolveOpacity("model", merged)).toMatchObject({
+      opacity: 1,
+      transparent: false,
+    });
+    expect(controller.isOpaque(hidden, grouped)).toBe(true);
+
+    controller.opacityGroups.get(1)!.opacity = 0.02;
+    renderer.setOpacityGroupValue("model", 1, 0.02);
+    expect(renderer.resolveOpacity("model", merged)).toMatchObject({
+      opacity: 0.02,
+      transparent: true,
+    });
+    expect(controller.isOpaque(hidden, grouped)).toBe(false);
+  });
+});
+
 describe("polygon offset depth bias", () => {
   const request = {
     modelId: "model",

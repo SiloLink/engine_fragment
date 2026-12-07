@@ -25711,10 +25711,15 @@ class MaterialUtils {
         combined[property] = definition[property];
       }
     }
+    if (original.opacity === 0 && definition.opacity === void 0 && definition.color !== void 0 && _explicitProps?.includes("color")) {
+      combined.opacity = 1;
+      combined.transparent = false;
+    }
     const scale = definition.opacityScale;
     if (scale !== void 0) {
-      combined.opacity = (original.opacity ?? 1) * scale;
-      combined.transparent = original.transparent || combined.opacity < 1;
+      const opacity = combined.opacity ?? 1;
+      combined.opacity = opacity * scale;
+      combined.transparent = combined.transparent || combined.opacity < 1;
     }
     return combined;
   }
@@ -33187,8 +33192,8 @@ class VirtualMaterialController {
     const highlight = highlightId ? this.getRequired(highlightId) : void 0;
     const effective = MaterialUtils.mergeHighlight(material, highlight);
     const group = highlight?.opacityGroup === void 0 ? void 0 : this.opacityGroups.get(highlight.opacityGroup);
-    const opacity = group ? (group.relative ? material.opacity : 1) * group.opacity : effective.opacity;
-    const transparent = group ? group.relative && material.transparent || opacity < 1 : effective.transparent;
+    const opacity = group ? (group.relative ? effective.opacity : 1) * group.opacity : effective.opacity;
+    const transparent = group ? group.relative && effective.transparent || opacity < 1 : effective.transparent;
     return opacity === 1 && !transparent;
   }
   /** Live groups keep canonical triangle order across scalar opacity changes. */

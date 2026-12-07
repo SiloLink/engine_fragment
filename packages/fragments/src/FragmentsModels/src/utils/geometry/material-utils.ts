@@ -22,11 +22,23 @@ export class MaterialUtils {
         (combined as any)[property] = (definition as any)[property];
       }
     }
-    // A relative opacity scales whatever opacity this original material has.
+    // A color painted on a fully transparent material would not show, so the
+    // surface counts as opaque unless the highlight states an opacity itself.
+    if (
+      original.opacity === 0 &&
+      definition.opacity === undefined &&
+      definition.color !== undefined &&
+      _explicitProps?.includes("color")
+    ) {
+      combined.opacity = 1;
+      combined.transparent = false;
+    }
+    // A relative opacity scales whatever opacity the surface has by now.
     const scale = definition.opacityScale;
     if (scale !== undefined) {
-      combined.opacity = (original.opacity ?? 1) * scale;
-      combined.transparent = original.transparent || combined.opacity < 1;
+      const opacity = combined.opacity ?? 1;
+      combined.opacity = opacity * scale;
+      combined.transparent = combined.transparent || combined.opacity < 1;
     }
     return combined;
   }

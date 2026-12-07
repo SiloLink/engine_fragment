@@ -62,11 +62,13 @@ export class VirtualMaterialController {
       highlight?.opacityGroup === undefined
         ? undefined
         : this.opacityGroups.get(highlight.opacityGroup);
+    // As the main thread resolves it: a relative group scales the opacity
+    // the highlight leaves the surface with.
     const opacity = group
-      ? (group.relative ? material.opacity : 1) * group.opacity
+      ? (group.relative ? effective.opacity : 1) * group.opacity
       : effective.opacity;
     const transparent = group
-      ? (group.relative && material.transparent) || opacity < 1
+      ? (group.relative && effective.transparent) || opacity < 1
       : effective.transparent;
     return opacity === 1 && !transparent;
   }
