@@ -16,6 +16,7 @@ import {
   RaycastData,
   RectangleRaycastData,
   RelsChange,
+  RemoteFragmentSource,
   ResultInputType,
   SelectionInputType,
   SnappingRaycastData,
@@ -496,6 +497,14 @@ export class FragmentsModel implements IFragmentsModel<true> {
   }
 
   /**
+   * Get all local IDs (as a transferred Uint32Array) alongside their parallel
+   * GUIDs in a single worker round-trip.
+   */
+  getLocalIdsAndGuids() {
+    return this._dataManager.getLocalIdsAndGuids(this);
+  }
+
+  /**
    * Get the buffer of the model.
    * @param raw - Whether to get the raw buffer. If false, it will be compressed.
    */
@@ -757,6 +766,15 @@ export class FragmentsModel implements IFragmentsModel<true> {
   }
 
   /**
+   * Get world-space bounding boxes as a packed flat `Float64Array` of
+   * `[minX, minY, minZ, maxX, maxY, maxZ]` tuples, avoiding per-item `THREE.Box3`
+   * allocations and transferring the backing buffer directly from the worker.
+   */
+  getBoxesFlat(localIds?: number[] | Uint32Array, omitEmpty = true) {
+    return this._boxManager.getBoxesFlat(this, localIds, omitEmpty);
+  }
+
+  /**
    * Get the absolute alignments of the model (if any).
    */
   getAlignments() {
@@ -803,6 +821,14 @@ export class FragmentsModel implements IFragmentsModel<true> {
    */
   getGrids(config?: GridsConfig) {
     return this._gridsManager.getGrids(config);
+  }
+
+  /**
+   * Returns whether this model contains any grid entities, without building
+   * Three.js geometry or requiring a label font.
+   */
+  hasGrids() {
+    return this._gridsManager.hasGrids();
   }
 
   /**
@@ -1309,6 +1335,21 @@ export class FragmentsModel implements IFragmentsModel<true> {
   ) {
     if (this._isSetup) return;
     await this._setupManager.setup(this, this._bbox, data, raw, config);
+    this._isLoaded = true;
+    this._isProcessing = true;
+    this._isSetup = true;
+  }
+
+  /**
+   * Internal method to set up the model directly from a remote source in the worker.
+   */
+  async _setupFromUrl(
+    source: RemoteFragmentSource,
+    raw?: boolean,
+    config?: VirtualModelConfig,
+  ) {
+    if (this._isSetup) return;
+    await this._setupManager.setupFromUrl(this, this._bbox, source, raw, config);
     this._isLoaded = true;
     this._isProcessing = true;
     this._isSetup = true;

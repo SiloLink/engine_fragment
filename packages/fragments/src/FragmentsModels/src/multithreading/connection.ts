@@ -113,6 +113,12 @@ export class Connection {
     if (input.itemLocalIds) {
       content.push(input.itemLocalIds.buffer);
     }
+    if (input.flatBoxes instanceof Float64Array) {
+      content.push(input.flatBoxes.buffer);
+    }
+    if (input.result?.localIds instanceof Uint32Array) {
+      content.push(input.result.localIds.buffer);
+    }
     connection.postMessage(input, content);
   }
 

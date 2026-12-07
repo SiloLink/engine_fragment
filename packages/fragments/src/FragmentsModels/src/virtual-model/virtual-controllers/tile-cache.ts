@@ -14,10 +14,10 @@ export class TileCache<T> {
     return this._bytes;
   }
 
-  setBudget(bytes: number) {
+  setBudget(bytes: number): boolean {
     TileCache.validateBytes(bytes);
     this._budget = bytes;
-    this.trim();
+    return this.trim() > 0;
   }
 
   retain(entry: T, bytes: number) {
@@ -48,12 +48,15 @@ export class TileCache<T> {
     this._bytes = 0;
   }
 
-  private trim(limit = this._budget) {
+  private trim(limit = this._budget): number {
+    let evicted = 0;
     while (this._bytes > limit) {
       const entry = this._entries.keys().next().value!;
       this.remove(entry);
       this.evict(entry);
+      evicted++;
     }
+    return evicted;
   }
 
   private static validateBytes(bytes: number) {

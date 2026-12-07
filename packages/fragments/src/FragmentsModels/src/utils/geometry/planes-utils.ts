@@ -1,44 +1,37 @@
 import * as THREE from "three";
 
 export class PlanesUtils {
-  private static tempPoint = new THREE.Vector3();
-  private static dimensions = ["x", "y", "z"] as const;
-
   static containedInParallelPlanes(ps: THREE.Plane[], point: THREE.Vector3) {
-    let result = true;
-    for (const clipPlane of ps) {
-      const distance = clipPlane.distanceToPoint(point);
-      const isInFront = distance >= 0;
-      result = result && isInFront;
-    }
-    return result;
-  }
-
-  static collides(box: THREE.Box3, ps: THREE.Plane[], included: boolean) {
-    for (const plane of ps) {
-      const distance = this.getPointDistance(plane, included, box);
-      if (distance < 0) {
+    for (let i = 0; i < ps.length; i++) {
+      if (ps[i].distanceToPoint(point) < 0) {
         return false;
       }
     }
     return true;
   }
 
-  private static getPointDistance(
-    plane: THREE.Plane,
-    included: boolean,
-    box: THREE.Box3,
-  ) {
-    const normal = plane.normal;
-    for (const dim of this.dimensions) {
-      const isPositive = normal[dim] >= 0.0;
-      const isMax = isPositive !== included;
-      if (isMax) {
-        this.tempPoint[dim] = box.max[dim];
-      } else {
-        this.tempPoint[dim] = box.min[dim];
+  static collides(box: THREE.Box3, ps: THREE.Plane[], included: boolean) {
+    const min = box.min;
+    const max = box.max;
+    const minX = min.x;
+    const minY = min.y;
+    const minZ = min.z;
+    const maxX = max.x;
+    const maxY = max.y;
+    const maxZ = max.z;
+    for (let i = 0; i < ps.length; i++) {
+      const plane = ps[i];
+      const n = plane.normal;
+      const nx = n.x;
+      const ny = n.y;
+      const nz = n.z;
+      const px = (nx >= 0.0) !== included ? maxX : minX;
+      const py = (ny >= 0.0) !== included ? maxY : minY;
+      const pz = (nz >= 0.0) !== included ? maxZ : minZ;
+      if (nx * px + ny * py + nz * pz + plane.constant < 0) {
+        return false;
       }
     }
-    return plane.distanceToPoint(this.tempPoint);
+    return true;
   }
 }

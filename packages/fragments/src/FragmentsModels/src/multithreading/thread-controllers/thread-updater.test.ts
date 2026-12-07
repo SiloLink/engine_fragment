@@ -145,4 +145,23 @@ describe("ThreadUpdater scheduling", () => {
     updater.stop();
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it("wakes immediately from idle backoff when new view work arrives", () => {
+    const model = createModel();
+    models.set("model", model);
+    updater.setUpdateDelay(128);
+
+    updater.start();
+    vi.advanceTimersToNextTimer();
+    expect(model.update).toHaveBeenCalledTimes(1);
+
+    // Sleeping in the 128ms idle delay: advancing 10ms does not run update.
+    vi.advanceTimersByTime(10);
+    expect(model.update).toHaveBeenCalledTimes(1);
+
+    // Waking reschedules immediately (0ms).
+    updater.wake();
+    vi.advanceTimersByTime(1);
+    expect(model.update).toHaveBeenCalledTimes(2);
+  });
 });

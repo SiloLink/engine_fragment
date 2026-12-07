@@ -6,6 +6,7 @@ import {
   VirtualModelConfig,
   LoadProgressEvent,
   MultiThreadingRequestClass,
+  RemoteFragmentSource,
   isRawBuffer,
 } from "./src";
 import { FragmentsConnection } from "./src/multithreading/fragments-connection";
@@ -181,6 +182,8 @@ export class FragmentsModels {
     string,
     (event: LoadProgressEvent) => void
   >();
+  /** Models whose CREATE_MODEL RPC is still in flight on a worker. */
+  private _loadingModels = new Map<string, FragmentsModel>();
 
   private _isDisposed = false;
   private _autoRedrawInterval: any = null;
@@ -284,6 +287,59 @@ export class FragmentsModels {
       frozen?: boolean;
     },
   ) {
+    // Auto-detect compression when the caller did not specify it, so a raw or
+    // deflated buffer both just work. An explicit `raw` always wins.
+    const bytes =
+      buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+    const raw = options.raw ?? isRawBuffer(bytes);
+    return this._loadInternal(options, (model, virtualModelConfig) =>
+      model._setup(buffer, raw, virtualModelConfig),
+    );
+  }
+
+  /**
+   * Loads a fragments model directly from a remote URL (and optional browser
+   * CacheStorage entry) inside a worker thread, streaming download and native
+   * decompression off the main thread with zero main-thread buffer copies.
+   */
+  async loadFromUrl(
+    source: RemoteFragmentSource,
+    options: {
+      modelId: string;
+      camera?: THREE.PerspectiveCamera | THREE.OrthographicCamera;
+      viewSize?: number;
+      clippingPlanes?: THREE.Plane[];
+      raw?: boolean;
+      userData?: Record<string, any>;
+      virtualModelConfig?: VirtualModelConfig;
+      onProgress?: (event: LoadProgressEvent) => void;
+      threadGroup?: string;
+      frozen?: boolean;
+    },
+  ) {
+    return this._loadInternal(options, (model, virtualModelConfig) =>
+      model._setupFromUrl(source, options.raw, virtualModelConfig),
+    );
+  }
+
+  private async _loadInternal(
+    options: {
+      modelId: string;
+      camera?: THREE.PerspectiveCamera | THREE.OrthographicCamera;
+      viewSize?: number;
+      clippingPlanes?: THREE.Plane[];
+      raw?: boolean;
+      userData?: Record<string, any>;
+      virtualModelConfig?: VirtualModelConfig;
+      onProgress?: (event: LoadProgressEvent) => void;
+      threadGroup?: string;
+      frozen?: boolean;
+    },
+    setupModel: (
+      model: FragmentsModel,
+      virtualModelConfig: VirtualModelConfig,
+    ) => Promise<void>,
+  ) {
     // Record the model's group before we issue any worker request so the
     // pool routing in fragments-connection picks the right thread.
     this._connection.setModelThreadGroup(options.modelId, options.threadGroup);
@@ -311,13 +367,17 @@ export class FragmentsModels {
       if (
         this._isDisposed ||
         disposed ||
-        this.models.list.get(model.modelId) !== model
+        (this.models.list.get(model.modelId) !== model &&
+          this._loadingModels.get(model.modelId) !== model)
       ) {
         throw new Error("Fragments: model disposed while loading");
       }
     };
     model.onBeforeDispose.add(() => {
       disposed = true;
+      if (this._loadingModels.get(model.modelId) === model) {
+        this._loadingModels.delete(model.modelId);
+      }
       this._geometryCache.retire(model);
     });
     model.onDisposed.add(() => {
@@ -349,27 +409,35 @@ export class FragmentsModels {
       this._progressCallbacks.set(options.modelId, options.onProgress);
     }
 
-    // Auto-detect compression when the caller did not specify it, so a raw or
-    // deflated buffer both just work. An explicit `raw` always wins.
-    const bytes =
-      buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
-    const raw = options.raw ?? isRawBuffer(bytes);
-
     try {
+      // Keep the model out of the public `models.list` until its worker-side
+      // VirtualFragmentsModel exists, so concurrent multi-model listeners (e.g.
+      // OBC.FragmentsManager calling `getCoordinates` on list entries) never
+      // invoke RPCs on a model still downloading or parsing.
+      this._loadingModels.set(model.modelId, model);
+      await setupModel(model, virtualModelConfig);
+      assertActive();
+      if (this._loadingModels.get(model.modelId) === model) {
+        this._loadingModels.delete(model.modelId);
+      }
       this.models.list.set(model.modelId, model);
-      await model._setup(buffer, raw, virtualModelConfig);
       const cacheSize = await model.threads.invoke(
         model.modelId,
         "getGeometryCacheSize",
       );
       assertActive();
       await this._geometryCache.register(model, cacheSize, async (bytes) => {
-        await model.threads.invoke(model.modelId, "setGeometryCacheBudget", [
-          bytes,
-        ]);
+        const evicted = await model.threads.invoke(
+          model.modelId,
+          "setGeometryCacheBudget",
+          [bytes],
+        );
         // Worker acknowledgement only means DELETEs reached the queue. Wait
-        // until they have been applied before transferring their reservation.
-        await this.models.whenIdle();
+        // until they have been applied before transferring their reservation,
+        // unless the worker confirmed nothing was evicted.
+        if (evicted !== false) {
+          await this.models.whenIdle();
+        }
       });
       assertActive();
       if (this.settings.autoCoordinate) {
@@ -390,6 +458,9 @@ export class FragmentsModels {
       }
     } catch (e) {
       this._progressCallbacks.delete(options.modelId);
+      if (this._loadingModels.get(model.modelId) === model) {
+        this._loadingModels.delete(model.modelId);
+      }
       // Fully dispose partial state — this tears down the worker thread
       // (if this was the last model on it), clears transferred materials,
       // removes the model object from its parent, and deletes it from the
@@ -438,7 +509,11 @@ export class FragmentsModels {
       this._pendingForcedResolve = null;
     }
     this._pendingForcedUpdate = null;
-    const models = Array.from(this.models.list.values());
+    const models = new Set<FragmentsModel>([
+      ...this.models.list.values(),
+      ...this._loadingModels.values(),
+    ]);
+    this._loadingModels.clear();
     const promises = [];
     for (const model of models) {
       promises.push(model.dispose());
@@ -453,7 +528,8 @@ export class FragmentsModels {
    * @param modelId - The unique identifier of the model to dispose.
    */
   async disposeModel(modelId: string) {
-    const model = this.models.list.get(modelId);
+    const model =
+      this.models.list.get(modelId) ?? this._loadingModels.get(modelId);
     if (model) {
       await model.dispose();
     }
@@ -581,7 +657,9 @@ export class FragmentsModels {
       }
       return;
     }
-    const model = this.models.list.get(message.modelId);
+    const model =
+      this.models.list.get(message.modelId) ??
+      this._loadingModels.get(message.modelId);
     if (model) {
       await model.handleRequest(message);
     }

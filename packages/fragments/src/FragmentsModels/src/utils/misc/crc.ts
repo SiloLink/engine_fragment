@@ -10,8 +10,20 @@ import { MaterialUtils } from "../geometry/material-utils";
 
 type SupportedType = "number" | "boolean" | "string" | "object";
 
+const CRC_POLY = 0x82f63b78;
+// Bit-exact 512-entry table for the signed-shift CRC step (bits 31 and 0..7).
+const CRC_TABLE = new Int32Array(512);
+for (let neg = 0; neg < 2; neg++) {
+  for (let b = 0; b < 256; b++) {
+    let r = (neg ? -0x80000000 : 0) | b;
+    for (let j = 0; j < 8; j++) {
+      r = r & 1 ? (r >> 1) ^ CRC_POLY : r >> 1;
+    }
+    CRC_TABLE[(neg << 8) | b] = r;
+  }
+}
+
 export class CRC {
-  private static readonly _polynomial = 0x82f63b78;
   private readonly _core = new CRCData();
   private readonly _handlers: {
     [key: string]: (input: any) => void;
@@ -52,15 +64,39 @@ export class CRC {
 
   generate(input: (number | boolean | string | object)[]) {
     this.reset();
-    for (const item of input) {
-      this.compute(item);
+    for (let i = 0; i < input.length; i++) {
+      this.compute(input[i]);
     }
     return this.value;
   }
 
   compute(input: number | boolean | string | object) {
+    if (typeof input === "number") {
+      this.computeNumber(input);
+      return this;
+    }
     const handler = this.getHandler(input);
     handler(input);
+    return this;
+  }
+
+  computeInt(input: number) {
+    const intVal = input | 0;
+    let r = this._result;
+    r = ((r >>> 8) & 0x007fffff) ^ CRC_TABLE[(r < 0 ? 256 : 0) | ((r ^ (intVal & 0xff)) & 0xff)];
+    r = ((r >>> 8) & 0x007fffff) ^ CRC_TABLE[(r < 0 ? 256 : 0) | ((r ^ ((intVal >>> 8) & 0xff)) & 0xff)];
+    r = ((r >>> 8) & 0x007fffff) ^ CRC_TABLE[(r < 0 ? 256 : 0) | ((r ^ ((intVal >>> 16) & 0xff)) & 0xff)];
+    r = ((r >>> 8) & 0x007fffff) ^ CRC_TABLE[(r < 0 ? 256 : 0) | ((r ^ ((intVal >>> 24) & 0xff)) & 0xff)];
+    this._result = r;
+    return this;
+  }
+
+  computeNumber(input: number) {
+    if (IntHelper.check(input)) {
+      return this.computeInt(input);
+    }
+    this._core.float[0] = input;
+    this.update();
     return this;
   }
 
@@ -101,37 +137,25 @@ export class CRC {
     const size = input.length;
     for (let i = 0; i < size; ++i) {
       const result = input.codePointAt(i)!;
-      this._core.int[0] = result;
-      this.update();
+      this.computeInt(result);
     }
   };
 
   private handleBoolean = (input: boolean) => {
-    if (input) {
-      this._core.int[0] = 1;
-    } else {
-      this._core.int[0] = 0;
-    }
-    this.update();
+    this.computeInt(input ? 1 : 0);
   };
 
   private handleNumber = (input: number) => {
-    const isInt = IntHelper.check(input);
-    const target = isInt ? this._core.int : this._core.float;
-    target[0] = input;
-    this.update();
+    this.computeNumber(input);
   };
 
   private update() {
-    for (let i = 0; i < this._core.s1; ++i) {
-      this._result ^= this._core.buffer[i];
-      for (let j = 0; j < this._core.s2; ++j) {
-        if (this._result & 1) {
-          this._result = (this._result >> 1) ^ CRC._polynomial;
-        } else {
-          this._result >>= 1;
-        }
-      }
-    }
+    const buf = this._core.buffer;
+    let r = this._result;
+    r = ((r >>> 8) & 0x007fffff) ^ CRC_TABLE[(r < 0 ? 256 : 0) | ((r ^ buf[0]) & 0xff)];
+    r = ((r >>> 8) & 0x007fffff) ^ CRC_TABLE[(r < 0 ? 256 : 0) | ((r ^ buf[1]) & 0xff)];
+    r = ((r >>> 8) & 0x007fffff) ^ CRC_TABLE[(r < 0 ? 256 : 0) | ((r ^ buf[2]) & 0xff)];
+    r = ((r >>> 8) & 0x007fffff) ^ CRC_TABLE[(r < 0 ? 256 : 0) | ((r ^ buf[3]) & 0xff)];
+    this._result = r;
   }
 }

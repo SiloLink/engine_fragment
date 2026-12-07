@@ -12,6 +12,13 @@ export class GridsController {
     this._fragments = virtualFragmentsModel;
   }
 
+  hasGrids() {
+    const gridCat = new RegExp(GRID_CATEGORY);
+    const allItemsIds = this._fragments.getItemsOfCategories([gridCat]);
+    const itemsIds = allItemsIds[GRID_CATEGORY];
+    return Boolean(itemsIds && itemsIds.length > 0);
+  }
+
   async getGrids() {
     const allGrids: GridData[] = [];
 

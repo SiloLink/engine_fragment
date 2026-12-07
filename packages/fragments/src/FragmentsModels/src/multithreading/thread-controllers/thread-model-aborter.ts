@@ -15,5 +15,6 @@ export class ThreadModelAborter extends ThreadController {
     // throw, unwinding the CREATE_MODEL call. Cleanup of any partial state
     // happens in ThreadModelCreator's catch block.
     this.thread.aborting.add(modelId);
+    this.thread.abortControllers?.get(modelId)?.abort();
   }
 }

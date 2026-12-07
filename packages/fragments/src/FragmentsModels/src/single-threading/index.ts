@@ -240,6 +240,14 @@ export class SingleThreadedFragmentsModel implements IFragmentsModel<false> {
     return this._virtualModel.getGuidsByLocalIds(localIds);
   }
 
+  getLocalIdsAndGuids() {
+    return this._virtualModel.getLocalIdsAndGuids();
+  }
+
+  hasGrids() {
+    return this._virtualModel.hasGrids();
+  }
+
   /**
    * Get the buffer of the model.
    * @param raw - Whether to get the raw buffer. If false, it will be compressed.

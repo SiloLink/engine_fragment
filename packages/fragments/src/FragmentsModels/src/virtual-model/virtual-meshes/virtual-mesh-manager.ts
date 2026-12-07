@@ -61,6 +61,11 @@ export abstract class VirtualMeshManager {
     this._templateController.add(code, mesh);
   }
 
+  protected getCachedMesh(id: number, lod: CurrentLod) {
+    const code = this.meshCode(id, lod);
+    return VirtualMemoryController.get(code);
+  }
+
   protected getMesh(id: number, lod: CurrentLod) {
     const code = this.meshCode(id, lod);
     const geometry = VirtualMemoryController.get(code);

@@ -2,9 +2,99 @@ import Pako from "pako";
 import {
   LoadAbortedError,
   MultiThreadingRequestClass,
+  RemoteFragmentSource,
 } from "../../model/model-types";
+import { isRawBuffer } from "../../utils/misc/buffer";
 import { ThreadController } from "./thread-controller";
 import { VirtualFragmentsModel } from "../../virtual-model";
+
+const CACHE_OPERATION_TIMEOUT_MS = 5_000;
+const DOWNLOAD_PROGRESS_INTERVAL_MS = 150;
+const LOAD_PROGRESS_MIN_INTERVAL_MS = 150;
+
+function isQuotaExceededError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "name" in error &&
+    (error as { name?: unknown }).name === "QuotaExceededError"
+  );
+}
+
+async function settleCacheOperation<T>(
+  operation: Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  let stopWaiting = () => {};
+  const interruption = new Promise<never>((_resolve, reject) => {
+    const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+    const deadline = setTimeout(() => {
+      reject(new Error("Model artifact cache operation timed out."));
+    }, CACHE_OPERATION_TIMEOUT_MS);
+    stopWaiting = () => {
+      clearTimeout(deadline);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([operation, interruption]);
+  } finally {
+    stopWaiting();
+  }
+}
+
+async function cleanupSupersededKeys(
+  cache: Cache,
+  cacheKeyUrl: string,
+  cacheVersionPrefixUrl: string,
+): Promise<void> {
+  try {
+    const requests = await cache.keys();
+    await Promise.all(
+      requests
+        .filter(
+          (req) =>
+            req.url !== cacheKeyUrl &&
+            req.url.startsWith(cacheVersionPrefixUrl),
+        )
+        .map((req) => cache.delete(req).catch(() => undefined)),
+    );
+  } catch {
+    // Best-effort cache maintenance.
+  }
+}
+
+async function evictCacheEntries(
+  cache: Cache,
+  cacheKeyUrl: string,
+  cacheVersionPrefixUrl?: string,
+): Promise<void> {
+  try {
+    const requests = (await cache.keys()).filter(
+      (req) => req.url !== cacheKeyUrl,
+    );
+    const superseded = cacheVersionPrefixUrl
+      ? requests.filter((req) => req.url.startsWith(cacheVersionPrefixUrl))
+      : [];
+    const others = cacheVersionPrefixUrl
+      ? requests.filter((req) => !req.url.startsWith(cacheVersionPrefixUrl))
+      : requests;
+    const candidates = [...superseded, ...others.slice(0, 4)];
+    for (const req of candidates) {
+      await cache.delete(req).catch(() => undefined);
+    }
+  } catch {
+    // Best-effort cache maintenance.
+  }
+}
+
+interface CacheSink {
+  cache: Cache;
+  cacheKeyUrl: string;
+  cacheVersionPrefixUrl?: string;
+}
 
 export class ThreadModelCreator extends ThreadController {
   protected getId() {
@@ -20,37 +110,64 @@ export class ThreadModelCreator extends ThreadController {
       }
     };
 
+    const abortController = input.source ? new AbortController() : undefined;
+    if (abortController && this.thread.abortControllers) {
+      this.thread.abortControllers.set(modelId, abortController);
+    }
     this.thread.loading.add(modelId);
     try {
-      this.inflate(input);
-      notify("decompressing", 1);
       throwIfAborted();
+      let model: VirtualFragmentsModel;
+      if (input.source) {
+        model = await this.loadFromRemoteSource(
+          input,
+          input.source as RemoteFragmentSource,
+          notify,
+          throwIfAborted,
+          abortController!.signal,
+        );
+      } else {
+        await this.inflate(input);
+        notify("decompressing", 1);
+        throwIfAborted();
 
-      // The updater is shared by the whole worker, so the latest loaded model
-      // controls the delay for every model assigned to this worker.
-      this.thread.controllerManager.updater.setUpdateDelay(
-        input.config?.multithreading?.threadUpdaterDelay,
-      );
+        // The updater is shared by the whole worker, so the latest loaded model
+        // controls the delay for every model assigned to this worker.
+        this.thread.controllerManager.updater.setUpdateDelay(
+          input.config?.multithreading?.threadUpdaterDelay,
+        );
 
-      const model = await this.createModel(input, notify, throwIfAborted);
+        model = await this.createModel(input, notify, throwIfAborted);
+      }
       this.finalize(input, model);
 
       notify("done", 1);
     } catch (e) {
       // Clean up any partial state the worker allocated for this model.
-      const partial = this.thread.list.get(modelId);
-      if (partial) {
-        try {
-          partial.dispose();
-        } catch {
-          // swallow — best-effort disposal of partial state
-        }
-        this.thread.list.delete(modelId);
+      this.disposePartial(modelId);
+      if (
+        this.thread.aborting.has(modelId) ||
+        abortController?.signal.aborted
+      ) {
+        throw new LoadAbortedError(modelId);
       }
       throw e;
     } finally {
+      this.thread.abortControllers?.delete(modelId);
       this.thread.aborting.delete(modelId);
       this.thread.loading.delete(modelId);
+    }
+  }
+
+  private disposePartial(modelId: string) {
+    const partial = this.thread.list.get(modelId);
+    if (partial) {
+      try {
+        partial.dispose();
+      } catch {
+        // swallow — best-effort disposal of partial state
+      }
+      this.thread.list.delete(modelId);
     }
   }
 
@@ -58,6 +175,450 @@ export class ThreadModelCreator extends ThreadController {
     input.boundingBox = model.getFullBBox();
     input.itemLocalIds = model.getItemLocalIds();
     input.modelData = undefined;
+    input.source = undefined;
+  }
+
+  private async loadFromRemoteSource(
+    input: any,
+    source: RemoteFragmentSource,
+    notify: (stage: string, progress: number) => void,
+    throwIfAborted: () => void,
+    signal: AbortSignal,
+  ): Promise<VirtualFragmentsModel> {
+    const cacheMode = source.cacheMode ?? "default";
+    const canUseCache =
+      cacheMode !== "bypass" &&
+      Boolean(source.cacheName && source.cacheKeyUrl) &&
+      typeof caches !== "undefined";
+
+    let openedCache: Cache | null = null;
+    if (canUseCache) {
+      try {
+        openedCache = await settleCacheOperation(
+          caches.open(source.cacheName!),
+          signal,
+        );
+      } catch {
+        throwIfAborted();
+        openedCache = null;
+      }
+    }
+
+    if (openedCache && source.cacheKeyUrl) {
+      let cachedResponse: Response | undefined;
+      try {
+        cachedResponse = await settleCacheOperation(
+          openedCache.match(source.cacheKeyUrl),
+          signal,
+        );
+      } catch {
+        throwIfAborted();
+        cachedResponse = undefined;
+      }
+
+      if (cachedResponse) {
+        try {
+          input.modelData = await this.decodeResponse(cachedResponse, {
+            raw: input.raw,
+            expectedByteLength: source.expectedByteLength,
+            notify,
+            throwIfAborted,
+            signal,
+            emitDownloadProgress: false,
+          });
+          notify("downloading", 1);
+          notify("decompressing", 1);
+          throwIfAborted();
+
+          this.thread.controllerManager.updater.setUpdateDelay(
+            input.config?.multithreading?.threadUpdaterDelay,
+          );
+          const model = await this.createModel(input, notify, throwIfAborted);
+          input.cacheStatus = "cache";
+          return model;
+        } catch (error) {
+          this.disposePartial(input.modelId);
+          if (
+            error instanceof LoadAbortedError ||
+            this.thread.aborting.has(input.modelId) ||
+            signal.aborted
+          ) {
+            throw new LoadAbortedError(input.modelId);
+          }
+          // Corrupted or truncated cached artifact: delete it and fall back to network.
+          await openedCache.delete(source.cacheKeyUrl).catch(() => undefined);
+          input.modelData = undefined;
+        }
+      }
+    }
+
+    throwIfAborted();
+    const fetchInit: RequestInit = { signal };
+    if (source.credentials !== undefined) {
+      fetchInit.credentials = source.credentials;
+    }
+    const response = await fetch(source.url, fetchInit);
+    throwIfAborted();
+    if (!response.ok) {
+      throw new Error(
+        `Unable to download Fragments artifact: ${response.status} ${response.statusText}.`,
+      );
+    }
+
+    const cacheSink: CacheSink | undefined =
+      openedCache && source.cacheKeyUrl && cacheMode === "default"
+        ? {
+            cache: openedCache,
+            cacheKeyUrl: source.cacheKeyUrl,
+            cacheVersionPrefixUrl: source.cacheVersionPrefixUrl,
+          }
+        : undefined;
+
+    input.modelData = await this.decodeResponse(response, {
+      raw: input.raw,
+      expectedByteLength: source.expectedByteLength,
+      notify,
+      throwIfAborted,
+      signal,
+      emitDownloadProgress: true,
+      cacheSink,
+    });
+    notify("downloading", 1);
+    notify("decompressing", 1);
+    throwIfAborted();
+
+    this.thread.controllerManager.updater.setUpdateDelay(
+      input.config?.multithreading?.threadUpdaterDelay,
+    );
+    const model = await this.createModel(input, notify, throwIfAborted);
+    input.cacheStatus = "network";
+    return model;
+  }
+
+  private async decodeResponse(
+    response: Response,
+    options: {
+      raw: boolean | undefined;
+      expectedByteLength: number | undefined;
+      notify: (stage: string, progress: number) => void;
+      throwIfAborted: () => void;
+      signal: AbortSignal;
+      emitDownloadProgress: boolean;
+      cacheSink?: CacheSink;
+    },
+  ): Promise<Uint8Array> {
+    const {
+      raw,
+      expectedByteLength,
+      notify,
+      throwIfAborted,
+      emitDownloadProgress,
+      cacheSink,
+    } = options;
+
+    if (!response.body) {
+      const buffer = await response.arrayBuffer();
+      throwIfAborted();
+      if (
+        expectedByteLength !== undefined &&
+        buffer.byteLength !== expectedByteLength
+      ) {
+        throw new Error(
+          `Downloaded Fragments artifact size mismatch: expected ${expectedByteLength} bytes, received ${buffer.byteLength}.`,
+        );
+      }
+      if (emitDownloadProgress) notify("downloading", 1);
+      if (cacheSink) {
+        const copy = buffer.slice(0);
+        void this.persistBufferToCache(cacheSink, copy);
+      }
+      const bytes = new Uint8Array(buffer);
+      const isRaw = raw ?? isRawBuffer(bytes);
+      return isRaw ? bytes : this.inflateBytes(bytes);
+    }
+
+    const reader = response.body.getReader();
+    const initialChunks: Uint8Array[] = [];
+    let initialBytes = 0;
+    let loaded = 0;
+    let lastProgressAt = 0;
+
+    const reportProgress = () => {
+      if (
+        !emitDownloadProgress ||
+        expectedByteLength === undefined ||
+        expectedByteLength <= 0
+      ) {
+        return;
+      }
+      const now = performance.now();
+      if (now - lastProgressAt >= DOWNLOAD_PROGRESS_INTERVAL_MS) {
+        lastProgressAt = now;
+        notify("downloading", Math.min(1, loaded / expectedByteLength));
+      }
+    };
+
+    const assertWithinLimit = (chunkBytes: number) => {
+      if (
+        expectedByteLength !== undefined &&
+        loaded + chunkBytes > expectedByteLength
+      ) {
+        throw new Error(
+          `Downloaded Fragments artifact exceeds its immutable size: expected ${expectedByteLength} bytes.`,
+        );
+      }
+    };
+
+    let streamDone = false;
+    try {
+      while (initialBytes < 2) {
+        const next = await reader.read();
+        throwIfAborted();
+        if (next.done) {
+          streamDone = true;
+          break;
+        }
+        const chunk = next.value;
+        if (!chunk || chunk.byteLength === 0) continue;
+        assertWithinLimit(chunk.byteLength);
+        initialChunks.push(chunk);
+        initialBytes += chunk.byteLength;
+        loaded += chunk.byteLength;
+        reportProgress();
+      }
+    } catch (error) {
+      await reader.cancel().catch(() => undefined);
+      reader.releaseLock();
+      throw error;
+    }
+
+    let isRaw: boolean;
+    if (raw !== undefined) {
+      isRaw = raw;
+    } else if (initialBytes < 2) {
+      isRaw = true;
+    } else if (initialChunks[0].byteLength >= 2) {
+      isRaw = isRawBuffer(initialChunks[0]);
+    } else {
+      const header = new Uint8Array(2);
+      header[0] = initialChunks[0][0];
+      header[1] = initialChunks[1][0];
+      isRaw = isRawBuffer(header);
+    }
+
+    let cacheWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
+    let cacheFailed = false;
+    if (cacheSink && typeof TransformStream !== "undefined") {
+      const cacheStream = new TransformStream<Uint8Array, Uint8Array>();
+      cacheWriter = cacheStream.writable.getWriter();
+      void cacheSink.cache
+        .put(
+          cacheSink.cacheKeyUrl,
+          new Response(cacheStream.readable, {
+            headers: { "Content-Type": "application/octet-stream" },
+          }),
+        )
+        .then(() => {
+          if (cacheSink.cacheVersionPrefixUrl) {
+            return cleanupSupersededKeys(
+              cacheSink.cache,
+              cacheSink.cacheKeyUrl,
+              cacheSink.cacheVersionPrefixUrl,
+            );
+          }
+          return undefined;
+        })
+        .catch((err) => {
+          cacheFailed = true;
+          if (isQuotaExceededError(err)) {
+            void evictCacheEntries(
+              cacheSink.cache,
+              cacheSink.cacheKeyUrl,
+              cacheSink.cacheVersionPrefixUrl,
+            );
+          }
+        });
+    }
+
+    const writeCacheChunk = async (chunk: Uint8Array) => {
+      if (!cacheWriter || cacheFailed) return;
+      try {
+        const writePromise = cacheWriter.write(chunk);
+        if (cacheWriter.desiredSize !== null && cacheWriter.desiredSize <= 0) {
+          await writePromise;
+        } else {
+          writePromise.catch(() => {
+            cacheFailed = true;
+          });
+        }
+      } catch {
+        cacheFailed = true;
+      }
+    };
+
+    const canStreamDecompress =
+      !isRaw &&
+      typeof DecompressionStream !== "undefined" &&
+      typeof Response !== "undefined";
+
+    if (canStreamDecompress) {
+      const ds = new DecompressionStream("deflate");
+      const dsWriter = ds.writable.getWriter();
+      let inflateError: unknown = null;
+      const inflatedPromise = new Response(ds.readable)
+        .arrayBuffer()
+        .catch((err) => {
+          inflateError = err;
+          return null;
+        });
+
+      try {
+        for (const chunk of initialChunks) {
+          await dsWriter.write(chunk as BufferSource);
+          await writeCacheChunk(chunk);
+        }
+        while (!streamDone) {
+          const next = await reader.read();
+          throwIfAborted();
+          if (next.done) break;
+          const chunk = next.value;
+          if (!chunk || chunk.byteLength === 0) continue;
+          assertWithinLimit(chunk.byteLength);
+          loaded += chunk.byteLength;
+          reportProgress();
+          await dsWriter.write(chunk as BufferSource);
+          await writeCacheChunk(chunk);
+        }
+        if (expectedByteLength !== undefined && loaded !== expectedByteLength) {
+          throw new Error(
+            `Downloaded Fragments artifact size mismatch: expected ${expectedByteLength} bytes, received ${loaded}.`,
+          );
+        }
+        await dsWriter.close();
+        if (cacheWriter && !cacheFailed) {
+          void cacheWriter.close().catch(() => undefined);
+        }
+        const rawBuffer = await inflatedPromise;
+        if (inflateError !== null || !rawBuffer) {
+          throw (
+            inflateError ??
+            new Error("Fragments: failed to decompress remote model stream.")
+          );
+        }
+        return new Uint8Array(rawBuffer);
+      } catch (error) {
+        await reader.cancel().catch(() => undefined);
+        await dsWriter.abort(error).catch(() => undefined);
+        if (cacheWriter && !cacheFailed) {
+          void cacheWriter.abort(error).catch(() => undefined);
+        }
+        await inflatedPromise;
+        throw error;
+      } finally {
+        reader.releaseLock();
+      }
+    }
+
+    // Raw buffer or fallback without DecompressionStream.
+    try {
+      let assembled: Uint8Array;
+      if (expectedByteLength !== undefined) {
+        assembled = new Uint8Array(expectedByteLength);
+        let offset = 0;
+        for (const chunk of initialChunks) {
+          assembled.set(chunk, offset);
+          offset += chunk.byteLength;
+          await writeCacheChunk(chunk);
+        }
+        while (!streamDone) {
+          const next = await reader.read();
+          throwIfAborted();
+          if (next.done) break;
+          const chunk = next.value;
+          if (!chunk || chunk.byteLength === 0) continue;
+          assertWithinLimit(chunk.byteLength);
+          assembled.set(chunk, offset);
+          offset += chunk.byteLength;
+          loaded += chunk.byteLength;
+          reportProgress();
+          await writeCacheChunk(chunk);
+        }
+        if (loaded !== expectedByteLength) {
+          throw new Error(
+            `Downloaded Fragments artifact size mismatch: expected ${expectedByteLength} bytes, received ${loaded}.`,
+          );
+        }
+      } else {
+        const chunks: Uint8Array[] = [...initialChunks];
+        for (const chunk of initialChunks) {
+          await writeCacheChunk(chunk);
+        }
+        while (!streamDone) {
+          const next = await reader.read();
+          throwIfAborted();
+          if (next.done) break;
+          const chunk = next.value;
+          if (!chunk || chunk.byteLength === 0) continue;
+          chunks.push(chunk);
+          loaded += chunk.byteLength;
+          reportProgress();
+          await writeCacheChunk(chunk);
+        }
+        assembled = new Uint8Array(loaded);
+        let offset = 0;
+        for (const chunk of chunks) {
+          assembled.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+      }
+      if (cacheWriter && !cacheFailed) {
+        void cacheWriter.close().catch(() => undefined);
+      }
+      return isRaw ? assembled : Pako.inflate(assembled);
+    } catch (error) {
+      await reader.cancel().catch(() => undefined);
+      if (cacheWriter && !cacheFailed) {
+        void cacheWriter.abort(error).catch(() => undefined);
+      }
+      throw error;
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
+  private async persistBufferToCache(
+    cacheSink: CacheSink,
+    bytes: ArrayBuffer,
+  ): Promise<void> {
+    const put = () =>
+      cacheSink.cache.put(
+        cacheSink.cacheKeyUrl,
+        new Response(bytes, {
+          headers: { "Content-Type": "application/octet-stream" },
+        }),
+      );
+    try {
+      await put();
+    } catch (err) {
+      if (!isQuotaExceededError(err)) return;
+      await evictCacheEntries(
+        cacheSink.cache,
+        cacheSink.cacheKeyUrl,
+        cacheSink.cacheVersionPrefixUrl,
+      );
+      try {
+        await put();
+      } catch {
+        return;
+      }
+    }
+    if (cacheSink.cacheVersionPrefixUrl) {
+      await cleanupSupersededKeys(
+        cacheSink.cache,
+        cacheSink.cacheKeyUrl,
+        cacheSink.cacheVersionPrefixUrl,
+      );
+    }
   }
 
   private async createModel(
@@ -91,15 +652,59 @@ export class ThreadModelCreator extends ThreadController {
     return model;
   }
 
-  private inflate(input: any) {
+  private async inflateBytes(bytes: Uint8Array): Promise<Uint8Array> {
+    // Native DecompressionStream beats pure-JS Pako by 2-4x on large models;
+    // keep Pako for small buffers where stream setup overhead dominates.
+    if (
+      bytes.byteLength >= 262_144 &&
+      typeof DecompressionStream !== "undefined" &&
+      typeof Response !== "undefined"
+    ) {
+      try {
+        const ds = new DecompressionStream("deflate");
+        const writer = ds.writable.getWriter();
+        // Feed and read concurrently so large buffers never copy into a Blob
+        // and never deadlock on internal stream backpressure.
+        const writeDone = writer
+          .write(bytes as BufferSource)
+          .then(() => writer.close())
+          .catch(() => undefined);
+        const buffer = await new Response(ds.readable).arrayBuffer();
+        await writeDone;
+        return new Uint8Array(buffer);
+      } catch {
+        // Fall back to Pako for non-standard/corrupt inputs so callers get
+        // the exact same error or lenient decode behavior as before.
+      }
+    }
+    return Pako.inflate(bytes);
+  }
+
+  private async inflate(input: any) {
     if (!input.raw) {
-      input.modelData = Pako.inflate(input.modelData);
+      const data = input.modelData;
+      const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+      input.modelData = await this.inflateBytes(bytes);
     }
   }
 
   private createProgressNotifier(modelId: string) {
     const { connection } = this.thread;
+    let lastStage = "";
+    let lastSentAt = -Infinity;
     return (stage: string, progress: number) => {
+      const now = performance.now();
+      const stageChanged = stage !== lastStage;
+      const isTerminal = progress >= 1 || stage === "done";
+      if (
+        !stageChanged &&
+        !isTerminal &&
+        now - lastSentAt < LOAD_PROGRESS_MIN_INTERVAL_MS
+      ) {
+        return;
+      }
+      lastStage = stage;
+      lastSentAt = now;
       // Fire-and-forget (same pattern as CREATE_MATERIAL transfer)
       connection.fetch({
         class: MultiThreadingRequestClass.LOAD_PROGRESS,

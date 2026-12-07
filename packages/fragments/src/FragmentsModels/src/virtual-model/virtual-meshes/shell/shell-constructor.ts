@@ -13,37 +13,68 @@ import {
 } from "./shell-topology";
 import { ShellUtils } from "./shell-utils";
 
+const EMPTY_FLOAT32 = new Float32Array(0);
+
 export class ShellConstructor {
   private readonly _topology = new ShellTopology();
   private readonly _vertices = new ShellVertexIndexer();
   private readonly _chunkBoundary = new ShellChunkBoundary();
-  private readonly _faceIdPerProfile = new Map<number, number>();
-  private readonly _quad = [
-    new THREE.Vector3(),
-    new THREE.Vector3(),
-    new THREE.Vector3(),
-    new THREE.Vector3(),
-  ];
-  private readonly _edgeA = new THREE.Vector3();
-  private readonly _edgeB = new THREE.Vector3();
-  private readonly _edgeC = new THREE.Vector3();
-  private readonly _crossA = new THREE.Vector3();
-  private readonly _crossB = new THREE.Vector3();
   private readonly _polygonNormal = new THREE.Vector3();
+  private readonly _rawFaceColors = new Map<number, number>();
+  private _faceIdPerProfile = new Uint32Array(256);
+  private _polyPositions = new Float32Array(256 * 3);
+  private _polyVertexIds = new Uint16Array(256);
+  private readonly _holeStarts: number[] = [];
   private _tileData!: TileData;
   private _tileIndex = 0;
   private _indexOffset = 0;
 
   construct(shell: Shell, meshData: TileData | TileData[]) {
     this._topology.setup(shell);
+    this._vertices.ensurePointCapacity(this._topology.pointDomain);
     this.getFaceIds(shell);
     this._tileIndex = 0;
     this.startBuffer(meshData);
 
-    const points = ShellUtils.getBuffer(shell);
+    const points =
+      shell.pointsLength() > 0 ? ShellUtils.getBuffer(shell) : EMPTY_FLOAT32;
     const count = ShellUtils.getProfilesLength(shell);
+    const hasHoles = this._topology.hasHoles;
     for (let profileId = 0; profileId < count; profileId++) {
       const profileStartVertexCount = this._vertices.size;
+      if (!hasHoles && this._topology.getProfileLength(profileId) === 3) {
+        const indices = this._tileData.indexBuffer!;
+        const off = this._indexOffset;
+        this._topology.indexTriangleInto(
+          profileId,
+          this._vertices,
+          indices,
+          off,
+        );
+        if (
+          this._chunkBoundary.shouldStartNewChunk(
+            profileStartVertexCount,
+            this._vertices.size,
+          )
+        ) {
+          this._vertices.rollback(profileStartVertexCount);
+          this.finishBuffer(points);
+          this._tileIndex++;
+          this.startBuffer(meshData);
+          this._topology.indexTriangleInto(
+            profileId,
+            this._vertices,
+            this._tileData.indexBuffer!,
+            this._indexOffset,
+          );
+          this._chunkBoundary.assertProfileFits(this._vertices.size);
+          this._indexOffset += 3;
+        } else {
+          this._indexOffset = off + 3;
+        }
+        continue;
+      }
+
       let profile = this._topology.get(profileId, this._vertices, true);
       if (
         this._chunkBoundary.shouldStartNewChunk(
@@ -70,31 +101,36 @@ export class ShellConstructor {
     points: Float32Array,
   ) {
     const hasHoles = profile.holes.length > 0;
+    const outerPointIds = profile.outer.pointIds;
     const outerVertexIds = profile.outer.vertexIds!;
-    if (profile.outer.pointIds.length === 3 && !hasHoles) {
-      this.emitTriangle(
-        outerVertexIds[0],
-        outerVertexIds[1],
-        outerVertexIds[2],
-      );
+    if (outerPointIds.length === 3 && !hasHoles) {
+      const indices = this._tileData.indexBuffer!;
+      const off = this._indexOffset;
+      indices[off] = outerVertexIds[0];
+      indices[off + 1] = outerVertexIds[1];
+      indices[off + 2] = outerVertexIds[2];
+      this._indexOffset = off + 3;
       return;
     }
 
     if (
-      profile.outer.pointIds.length === 4 &&
+      outerPointIds.length === 4 &&
       !hasHoles &&
-      this.isConvexQuad(profile.outer.pointIds, points)
+      this.isConvexQuad(outerPointIds, points)
     ) {
-      this.emitTriangle(
-        outerVertexIds[0],
-        outerVertexIds[1],
-        outerVertexIds[3],
-      );
-      this.emitTriangle(
-        outerVertexIds[3],
-        outerVertexIds[1],
-        outerVertexIds[2],
-      );
+      const indices = this._tileData.indexBuffer!;
+      const off = this._indexOffset;
+      const v0 = outerVertexIds[0];
+      const v1 = outerVertexIds[1];
+      const v2 = outerVertexIds[2];
+      const v3 = outerVertexIds[3];
+      indices[off] = v0;
+      indices[off + 1] = v1;
+      indices[off + 2] = v3;
+      indices[off + 3] = v3;
+      indices[off + 4] = v1;
+      indices[off + 5] = v2;
+      this._indexOffset = off + 6;
       return;
     }
 
@@ -106,15 +142,29 @@ export class ShellConstructor {
     points: Float32Array,
   ) {
     let pointCount = profile.outer.pointIds.length;
-    for (const hole of profile.holes) pointCount += hole.pointIds.length;
+    for (let h = 0; h < profile.holes.length; h++) {
+      pointCount += profile.holes[h].pointIds.length;
+    }
 
-    const positions = new Float32Array(pointCount * 3);
-    const vertexIds = new Uint16Array(pointCount);
+    if (this._polyPositions.length < pointCount * 3) {
+      let nextLen = this._polyPositions.length;
+      while (nextLen < pointCount * 3) nextLen *= 2;
+      this._polyPositions = new Float32Array(nextLen);
+    }
+    if (this._polyVertexIds.length < pointCount) {
+      let nextLen = this._polyVertexIds.length;
+      while (nextLen < pointCount) nextLen *= 2;
+      this._polyVertexIds = new Uint16Array(nextLen);
+    }
+
+    const positions = this._polyPositions.subarray(0, pointCount * 3);
+    const vertexIds = this._polyVertexIds;
     let pointOffset = 0;
     const copyContour = (contour: ShellContour) => {
+      const contourPointIds = contour.pointIds;
       const contourVertexIds = contour.vertexIds!;
-      for (let index = 0; index < contour.pointIds.length; index++) {
-        const sourceOffset = contour.pointIds[index] * 3;
+      for (let index = 0; index < contourPointIds.length; index++) {
+        const sourceOffset = contourPointIds[index] * 3;
         const targetOffset = pointOffset * 3;
         positions[targetOffset] = points[sourceOffset];
         positions[targetOffset + 1] = points[sourceOffset + 1];
@@ -125,19 +175,19 @@ export class ShellConstructor {
     };
 
     copyContour(profile.outer);
-    for (const hole of profile.holes) {
-      copyContour(hole);
-    }
-
-    const holeStarts: number[] = [];
+    const holeStarts = this._holeStarts;
+    holeStarts.length = 0;
     let holeOffset = profile.outer.pointIds.length;
-    for (const hole of profile.holes) {
+    for (let h = 0; h < profile.holes.length; h++) {
+      const hole = profile.holes[h];
+      copyContour(hole);
       holeStarts.push(holeOffset);
       holeOffset += hole.pointIds.length;
     }
 
     this.computePolygonNormal(positions, profile.outer.pointIds.length);
     const dimensions = FaceUtils.getEarcutDimensions(this._polygonNormal);
+    const indices = this._tileData.indexBuffer!;
     earcut(
       positions,
       holeStarts.length > 0 ? holeStarts : undefined,
@@ -145,19 +195,21 @@ export class ShellConstructor {
       dimensions[0],
       dimensions[1],
       (first: number, second: number, third: number) => {
-        this.emitTriangle(
-          vertexIds[first],
-          vertexIds[second],
-          vertexIds[third],
-        );
+        const off = this._indexOffset;
+        indices[off] = vertexIds[first];
+        indices[off + 1] = vertexIds[second];
+        indices[off + 2] = vertexIds[third];
+        this._indexOffset = off + 3;
       },
     );
   }
 
   private computePolygonNormal(positions: Float32Array, count: number) {
-    this._polygonNormal.set(0, 0, 0);
+    let nx = 0;
+    let ny = 0;
+    let nz = 0;
     for (let index = 0; index < count; index++) {
-      const next = (index + 1) % count;
+      const next = index + 1 < count ? index + 1 : 0;
       const currentOffset = index * 3;
       const nextOffset = next * 3;
       const x1 = positions[currentOffset];
@@ -166,38 +218,46 @@ export class ShellConstructor {
       const y2 = positions[nextOffset + 1];
       const z1 = positions[currentOffset + 2];
       const z2 = positions[nextOffset + 2];
-      this._polygonNormal.x += (y1 - y2) * (z1 + z2);
-      this._polygonNormal.y += (z1 - z2) * (x1 + x2);
-      this._polygonNormal.z += (x1 - x2) * (y1 + y2);
+      nx += (y1 - y2) * (z1 + z2);
+      ny += (z1 - z2) * (x1 + x2);
+      nz += (x1 - x2) * (y1 + y2);
     }
-    this._polygonNormal.normalize();
+    this._polygonNormal.set(nx, ny, nz).normalize();
   }
 
   private isConvexQuad(
     pointIds: Uint16Array | Uint32Array,
     points: Float32Array,
   ) {
-    for (let index = 0; index < 4; index++) {
-      const offset = pointIds[index] * 3;
-      this._quad[index].set(
-        points[offset],
-        points[offset + 1],
-        points[offset + 2],
-      );
-    }
-    this._edgeA.copy(this._quad[1]).sub(this._quad[0]);
-    this._edgeB.copy(this._quad[2]).sub(this._quad[0]);
-    this._edgeC.copy(this._quad[3]).sub(this._quad[0]);
-    this._crossA.crossVectors(this._edgeA, this._edgeB);
-    this._crossB.crossVectors(this._edgeB, this._edgeC);
-    return this._crossA.dot(this._crossB) > 0;
-  }
+    const o0 = pointIds[0] * 3;
+    const o1 = pointIds[1] * 3;
+    const o2 = pointIds[2] * 3;
+    const o3 = pointIds[3] * 3;
+    const x0 = points[o0];
+    const y0 = points[o0 + 1];
+    const z0 = points[o0 + 2];
 
-  private emitTriangle(first: number, second: number, third: number) {
-    const indices = this._tileData.indexBuffer!;
-    indices[this._indexOffset++] = first;
-    indices[this._indexOffset++] = second;
-    indices[this._indexOffset++] = third;
+    const ax = points[o1] - x0;
+    const ay = points[o1 + 1] - y0;
+    const az = points[o1 + 2] - z0;
+
+    const bx = points[o2] - x0;
+    const by = points[o2 + 1] - y0;
+    const bz = points[o2 + 2] - z0;
+
+    const cx = points[o3] - x0;
+    const cy = points[o3 + 1] - y0;
+    const cz = points[o3 + 2] - z0;
+
+    const cax = ay * bz - az * by;
+    const cay = az * bx - ax * bz;
+    const caz = ax * by - ay * bx;
+
+    const cbx = by * cz - bz * cy;
+    const cby = bz * cx - bx * cz;
+    const cbz = bx * cy - by * cx;
+
+    return cax * cbx + cay * cby + caz * cbz > 0;
   }
 
   private startBuffer(bufferGeometries: AnyTileData) {
@@ -207,58 +267,79 @@ export class ShellConstructor {
       this._tileData = bufferGeometries;
     }
     this._tileData.indexBuffer = new Uint16Array(this._tileData.indexCount!);
-    this._tileData.positionBuffer = new Float32Array(
-      this._tileData.positionCount!,
-    );
-    this._tileData.normalBuffer = new Int16Array(this._tileData.normalCount!);
-    this._tileData.faceIdBuffer = new Uint32Array(
-      this._tileData.positionCount! / 3,
-    );
     this._vertices.reset();
     this._indexOffset = 0;
   }
 
   private finishBuffer(points: Float32Array) {
-    const positions = this._tileData.positionBuffer!;
-    const normals = this._tileData.normalBuffer!;
-    const faceIds = this._tileData.faceIdBuffer!;
-    for (let index = 0; index < this._vertices.vertices.length; index++) {
-      const vertex = this._vertices.vertices[index];
-      const sourceOffset = vertex.pointId * 3;
+    const vertexCount = this._vertices.size;
+    const attrCount = vertexCount * 3;
+    this._tileData.positionCount = attrCount;
+    this._tileData.normalCount = attrCount;
+    this._tileData.exactCount = true;
+
+    const positions = new Float32Array(attrCount);
+    const normals = new Int16Array(attrCount);
+    const faceIds = new Uint32Array(vertexCount);
+    this._tileData.positionBuffer = positions;
+    this._tileData.normalBuffer = normals;
+    this._tileData.faceIdBuffer = faceIds;
+
+    const vPointIds = this._vertices.pointIds;
+    const vNormalX = this._vertices.normalX;
+    const vNormalY = this._vertices.normalY;
+    const vNormalZ = this._vertices.normalZ;
+    const vProfileIds = this._vertices.profileIds;
+    const faceIdPerProfile = this._faceIdPerProfile;
+
+    for (let index = 0; index < vertexCount; index++) {
+      const sourceOffset = vPointIds[index] * 3;
       const targetOffset = index * 3;
       positions[targetOffset] = points[sourceOffset];
       positions[targetOffset + 1] = points[sourceOffset + 1];
       positions[targetOffset + 2] = points[sourceOffset + 2];
-      normals[targetOffset] = vertex.normalX;
-      normals[targetOffset + 1] = vertex.normalY;
-      normals[targetOffset + 2] = vertex.normalZ;
-      faceIds[index] = this._faceIdPerProfile.get(vertex.profileId)!;
+      normals[targetOffset] = vNormalX[index];
+      normals[targetOffset + 1] = vNormalY[index];
+      normals[targetOffset + 2] = vNormalZ[index];
+      faceIds[index] = faceIdPerProfile[vProfileIds[index]];
     }
   }
 
   private getNextFaceId() {
     const maxUint32 = 4294967295;
-    return Math.random() * maxUint32;
+    return (Math.random() * maxUint32) >>> 0;
   }
 
   private getFaceIds(shell: Shell) {
-    this._faceIdPerProfile.clear();
     const faceIds = shell.profilesFaceIdsArray();
-    const colors = new Map<number, number>();
+    const count =
+      faceIds && faceIds.length > 0
+        ? faceIds.length
+        : ShellUtils.getProfilesLength(shell);
+    if (this._faceIdPerProfile.length < count) {
+      let nextLen = this._faceIdPerProfile.length;
+      while (nextLen < count) nextLen *= 2;
+      this._faceIdPerProfile = new Uint32Array(nextLen);
+    }
+    const faceIdPerProfile = this._faceIdPerProfile;
+
     if (faceIds && faceIds.length > 0) {
+      const colors = this._rawFaceColors;
+      colors.clear();
       for (let profileId = 0; profileId < faceIds.length; profileId++) {
         const rawFaceId = faceIds[profileId];
-        if (!colors.has(rawFaceId)) {
-          colors.set(rawFaceId, this.getNextFaceId());
+        let color = colors.get(rawFaceId);
+        if (color === undefined) {
+          color = this.getNextFaceId();
+          colors.set(rawFaceId, color);
         }
-        this._faceIdPerProfile.set(profileId, colors.get(rawFaceId)!);
+        faceIdPerProfile[profileId] = color;
       }
       return;
     }
 
-    const count = ShellUtils.getProfilesLength(shell);
     for (let profileId = 0; profileId < count; profileId++) {
-      this._faceIdPerProfile.set(profileId, this.getNextFaceId());
+      faceIdPerProfile[profileId] = this.getNextFaceId();
     }
   }
 }

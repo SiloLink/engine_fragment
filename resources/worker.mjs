@@ -13934,6 +13934,12 @@ class Connection {
     if (input.itemLocalIds) {
       content.push(input.itemLocalIds.buffer);
     }
+    if (input.flatBoxes instanceof Float64Array) {
+      content.push(input.flatBoxes.buffer);
+    }
+    if (input.result?.localIds instanceof Uint32Array) {
+      content.push(input.result.localIds.buffer);
+    }
     connection.postMessage(input, content);
   }
   onInput(input, state) {
@@ -18155,6 +18161,12 @@ var pako = {
   ungzip: ungzip_1,
   constants: constants_1
 };
+function isRawBuffer(bytes) {
+  if (bytes.length < 2) return true;
+  const isDeflateMethod = (bytes[0] & 15) === 8;
+  const headerIsMultipleOf31 = (bytes[0] << 8 | bytes[1]) % 31 === 0;
+  return !(isDeflateMethod && headerIsMultipleOf31);
+}
 class ThreadController {
   id;
   thread;
@@ -22701,38 +22713,37 @@ function disposeBoundsTree() {
   this.boundsTree = null;
 }
 class PlanesUtils {
-  static tempPoint = new Vector3();
-  static dimensions = ["x", "y", "z"];
   static containedInParallelPlanes(ps, point) {
-    let result = true;
-    for (const clipPlane of ps) {
-      const distance = clipPlane.distanceToPoint(point);
-      const isInFront = distance >= 0;
-      result = result && isInFront;
-    }
-    return result;
-  }
-  static collides(box, ps, included) {
-    for (const plane of ps) {
-      const distance = this.getPointDistance(plane, included, box);
-      if (distance < 0) {
+    for (let i = 0; i < ps.length; i++) {
+      if (ps[i].distanceToPoint(point) < 0) {
         return false;
       }
     }
     return true;
   }
-  static getPointDistance(plane, included, box) {
-    const normal = plane.normal;
-    for (const dim of this.dimensions) {
-      const isPositive = normal[dim] >= 0;
-      const isMax = isPositive !== included;
-      if (isMax) {
-        this.tempPoint[dim] = box.max[dim];
-      } else {
-        this.tempPoint[dim] = box.min[dim];
+  static collides(box, ps, included) {
+    const min = box.min;
+    const max = box.max;
+    const minX = min.x;
+    const minY = min.y;
+    const minZ = min.z;
+    const maxX = max.x;
+    const maxY = max.y;
+    const maxZ = max.z;
+    for (let i = 0; i < ps.length; i++) {
+      const plane = ps[i];
+      const n = plane.normal;
+      const nx = n.x;
+      const ny = n.y;
+      const nz = n.z;
+      const px = nx >= 0 !== included ? maxX : minX;
+      const py = ny >= 0 !== included ? maxY : minY;
+      const pz = nz >= 0 !== included ? maxZ : minZ;
+      if (nx * px + ny * py + nz * pz + plane.constant < 0) {
+        return false;
       }
     }
-    return plane.distanceToPoint(this.tempPoint);
+    return true;
   }
 }
 class CameraUtils {
@@ -25740,8 +25751,18 @@ class MaterialUtils {
     ]);
   }
 }
+const CRC_POLY = 2197175160;
+const CRC_TABLE = new Int32Array(512);
+for (let neg = 0; neg < 2; neg++) {
+  for (let b = 0; b < 256; b++) {
+    let r = (neg ? -2147483648 : 0) | b;
+    for (let j = 0; j < 8; j++) {
+      r = r & 1 ? r >> 1 ^ CRC_POLY : r >> 1;
+    }
+    CRC_TABLE[neg << 8 | b] = r;
+  }
+}
 class CRC {
-  static _polynomial = 2197175160;
   _core = new CRCData();
   _handlers;
   _result = -1;
@@ -25768,14 +25789,36 @@ class CRC {
   }
   generate(input) {
     this.reset();
-    for (const item of input) {
-      this.compute(item);
+    for (let i = 0; i < input.length; i++) {
+      this.compute(input[i]);
     }
     return this.value;
   }
   compute(input) {
+    if (typeof input === "number") {
+      this.computeNumber(input);
+      return this;
+    }
     const handler = this.getHandler(input);
     handler(input);
+    return this;
+  }
+  computeInt(input) {
+    const intVal = input | 0;
+    let r = this._result;
+    r = r >>> 8 & 8388607 ^ CRC_TABLE[(r < 0 ? 256 : 0) | (r ^ intVal & 255) & 255];
+    r = r >>> 8 & 8388607 ^ CRC_TABLE[(r < 0 ? 256 : 0) | (r ^ intVal >>> 8 & 255) & 255];
+    r = r >>> 8 & 8388607 ^ CRC_TABLE[(r < 0 ? 256 : 0) | (r ^ intVal >>> 16 & 255) & 255];
+    r = r >>> 8 & 8388607 ^ CRC_TABLE[(r < 0 ? 256 : 0) | (r ^ intVal >>> 24 & 255) & 255];
+    this._result = r;
+    return this;
+  }
+  computeNumber(input) {
+    if (IntHelper.check(input)) {
+      return this.computeInt(input);
+    }
+    this._core.float[0] = input;
+    this.update();
     return this;
   }
   reset() {
@@ -25811,35 +25854,23 @@ class CRC {
     const size = input.length;
     for (let i = 0; i < size; ++i) {
       const result = input.codePointAt(i);
-      this._core.int[0] = result;
-      this.update();
+      this.computeInt(result);
     }
   };
   handleBoolean = (input) => {
-    if (input) {
-      this._core.int[0] = 1;
-    } else {
-      this._core.int[0] = 0;
-    }
-    this.update();
+    this.computeInt(input ? 1 : 0);
   };
   handleNumber = (input) => {
-    const isInt = IntHelper.check(input);
-    const target = isInt ? this._core.int : this._core.float;
-    target[0] = input;
-    this.update();
+    this.computeNumber(input);
   };
   update() {
-    for (let i = 0; i < this._core.s1; ++i) {
-      this._result ^= this._core.buffer[i];
-      for (let j = 0; j < this._core.s2; ++j) {
-        if (this._result & 1) {
-          this._result = this._result >> 1 ^ CRC._polynomial;
-        } else {
-          this._result >>= 1;
-        }
-      }
-    }
+    const buf = this._core.buffer;
+    let r = this._result;
+    r = r >>> 8 & 8388607 ^ CRC_TABLE[(r < 0 ? 256 : 0) | (r ^ buf[0]) & 255];
+    r = r >>> 8 & 8388607 ^ CRC_TABLE[(r < 0 ? 256 : 0) | (r ^ buf[1]) & 255];
+    r = r >>> 8 & 8388607 ^ CRC_TABLE[(r < 0 ? 256 : 0) | (r ^ buf[2]) & 255];
+    r = r >>> 8 & 8388607 ^ CRC_TABLE[(r < 0 ? 256 : 0) | (r ^ buf[3]) & 255];
+    this._result = r;
   }
 }
 class MultiBufferData {
@@ -26309,36 +26340,6 @@ class TransformHelper {
     this._max.set(this._max.x, this._center.y, this._center.z);
   }
 }
-class BoxUtils {
-  static _temp = {
-    vector: new Vector3()
-  };
-  static getWidth(box) {
-    box.getSize(this._temp.vector);
-    if (this._temp.vector.x > this._temp.vector.y) {
-      this._temp.vector.set(
-        this._temp.vector.y,
-        this._temp.vector.x,
-        this._temp.vector.z
-      );
-    }
-    if (this._temp.vector.y > this._temp.vector.z) {
-      this._temp.vector.set(
-        this._temp.vector.x,
-        this._temp.vector.z,
-        this._temp.vector.y
-      );
-    }
-    if (this._temp.vector.x > this._temp.vector.y) {
-      this._temp.vector.set(
-        this._temp.vector.y,
-        this._temp.vector.x,
-        this._temp.vector.z
-      );
-    }
-    return this._temp.vector.y;
-  }
-}
 class FaceUtils {
   static getEarcutDimensions(normal) {
     const absX = Math.abs(normal.x);
@@ -26387,6 +26388,10 @@ class VirtualMeshManager {
     const code = this.meshCode(id, lod);
     VirtualMemoryController.lockIn(mesh);
     this._templateController.add(code, mesh);
+  }
+  getCachedMesh(id, lod) {
+    const code = this.meshCode(id, lod);
+    return VirtualMemoryController.get(code);
   }
   getMesh(id, lod) {
     const code = this.meshCode(id, lod);
@@ -26658,48 +26663,221 @@ class ShellUtils {
     return this._shellHole;
   }
 }
+const FACE_THRESHOLD = Math.cos(Math.PI / 8);
+const HALF_FACE_THRESHOLD = Math.cos(Math.PI / 16);
+const IS_LITTLE_ENDIAN$1 = new Uint16Array(new Uint8Array([1, 0]).buffer)[0] === 1;
+const EMPTY_UINT16 = new Uint16Array(0);
+const EMPTY_FLOAT32$1 = new Float32Array(0);
+const EMPTY_CONTOURS = [];
 class ShellVertexIndexer {
-  vertices = [];
-  _verticesByPoint = /* @__PURE__ */ new Map();
+  pointIds = new Uint32Array(256);
+  normalX = new Int16Array(256);
+  normalY = new Int16Array(256);
+  normalZ = new Int16Array(256);
+  profileIds = new Uint32Array(256);
+  faceGroups = new Uint32Array(256);
+  _next = new Int32Array(256);
+  _bucketOf = new Int32Array(256);
+  _buckets = new Int32Array(1024).fill(-1);
+  _bucketMask = 1023;
+  _touchedBuckets = new Int32Array(256);
+  _touchedCount = 0;
+  _pointHead = new Int32Array(256).fill(-1);
+  _touchedPoints = new Int32Array(256);
+  _touchedPointCount = 0;
+  _size = 0;
   get size() {
-    return this.vertices.length;
+    return this._size;
   }
   reset() {
-    this.vertices.length = 0;
-    this._verticesByPoint.clear();
+    const buckets = this._buckets;
+    const touchedBuckets = this._touchedBuckets;
+    for (let i = 0; i < this._touchedCount; i++) {
+      buckets[touchedBuckets[i]] = -1;
+    }
+    this._touchedCount = 0;
+    const pointHead = this._pointHead;
+    const touchedPoints = this._touchedPoints;
+    for (let i = 0; i < this._touchedPointCount; i++) {
+      pointHead[touchedPoints[i]] = -1;
+    }
+    this._touchedPointCount = 0;
+    this._size = 0;
   }
   rollback(size) {
-    for (let index = this.vertices.length - 1; index >= size; index--) {
-      const vertex = this.vertices[index];
-      const variants = this._verticesByPoint.get(vertex.pointId);
-      variants.pop();
-      if (variants.length === 0) this._verticesByPoint.delete(vertex.pointId);
-    }
-    this.vertices.length = size;
-  }
-  add(pointId, normalX, normalY, normalZ, profileId, faceGroup) {
-    let variants = this._verticesByPoint.get(pointId);
-    if (!variants) {
-      variants = [];
-      this._verticesByPoint.set(pointId, variants);
-    }
-    for (const existing of variants) {
-      const vertex = this.vertices[existing];
-      if (vertex.normalX === normalX && vertex.normalY === normalY && vertex.normalZ === normalZ && vertex.faceGroup === faceGroup) {
-        return existing;
+    const bucketOf = this._bucketOf;
+    const buckets = this._buckets;
+    const pointHead = this._pointHead;
+    const next = this._next;
+    for (let index = this._size - 1; index >= size; index--) {
+      const b = bucketOf[index];
+      if (b >= 0) {
+        buckets[b] = next[index];
+      } else {
+        pointHead[-(b + 2)] = next[index];
       }
     }
-    const index = this.vertices.length;
-    this.vertices.push({
-      pointId,
-      normalX,
-      normalY,
-      normalZ,
-      profileId,
-      faceGroup
-    });
-    variants.push(index);
+    this._size = size;
+  }
+  ensurePointCapacity(domain) {
+    if (this._pointHead.length < domain) {
+      let nextLen = this._pointHead.length;
+      while (nextLen < domain) nextLen *= 2;
+      const grown = new Int32Array(nextLen).fill(-1);
+      grown.set(this._pointHead);
+      this._pointHead = grown;
+    }
+  }
+  /**
+   * Direct-indexed vertex dedup for low-degree points (<= 16 incident faces).
+   * Avoids hashing and bucket rehashing while staying O(1) per vertex.
+   */
+  addDirect(pointId, nx, ny, nz, profileId, faceGroup) {
+    let pointHead = this._pointHead;
+    if (pointId >= pointHead.length) {
+      let nextLen = pointHead.length;
+      while (nextLen <= pointId) nextLen *= 2;
+      const grown = new Int32Array(nextLen).fill(-1);
+      grown.set(pointHead);
+      this._pointHead = grown;
+      pointHead = grown;
+    }
+    const next = this._next;
+    const normalX = this.normalX;
+    const normalY = this.normalY;
+    const normalZ = this.normalZ;
+    const faceGroups = this.faceGroups;
+    let existing = pointHead[pointId];
+    while (existing !== -1) {
+      if (faceGroups[existing] === faceGroup && normalX[existing] === nx && normalY[existing] === ny && normalZ[existing] === nz) {
+        return existing;
+      }
+      existing = next[existing];
+    }
+    const index = this._size;
+    if (index >= this.pointIds.length) {
+      this.growVertices(index + 1);
+    }
+    this.pointIds[index] = pointId;
+    this.normalX[index] = nx;
+    this.normalY[index] = ny;
+    this.normalZ[index] = nz;
+    this.profileIds[index] = profileId;
+    this.faceGroups[index] = faceGroup;
+    this._size = index + 1;
+    const prevHead = pointHead[pointId];
+    if (prevHead === -1) {
+      if (this._touchedPointCount >= this._touchedPoints.length) {
+        const grown = new Int32Array(this._touchedPoints.length * 2);
+        grown.set(this._touchedPoints);
+        this._touchedPoints = grown;
+      }
+      this._touchedPoints[this._touchedPointCount++] = pointId;
+    }
+    this._bucketOf[index] = -(pointId + 2);
+    this._next[index] = prevHead;
+    pointHead[pointId] = index;
     return index;
+  }
+  add(pointId, nx, ny, nz, profileId, faceGroup) {
+    const buckets = this._buckets;
+    const next = this._next;
+    const pointIds = this.pointIds;
+    const normalX = this.normalX;
+    const normalY = this.normalY;
+    const normalZ = this.normalZ;
+    const faceGroups = this.faceGroups;
+    const bucket = (Math.imul(pointId, 2654435761) ^ Math.imul(faceGroup, 2246822519)) & this._bucketMask;
+    let existing = buckets[bucket];
+    while (existing !== -1) {
+      if (pointIds[existing] === pointId && faceGroups[existing] === faceGroup && normalX[existing] === nx && normalY[existing] === ny && normalZ[existing] === nz) {
+        return existing;
+      }
+      existing = next[existing];
+    }
+    const index = this._size;
+    if (index >= this.pointIds.length) {
+      this.growVertices(index + 1);
+    }
+    this.pointIds[index] = pointId;
+    this.normalX[index] = nx;
+    this.normalY[index] = ny;
+    this.normalZ[index] = nz;
+    this.profileIds[index] = profileId;
+    this.faceGroups[index] = faceGroup;
+    this._size = index + 1;
+    if (this._size * 2 > this._buckets.length) {
+      this.growBuckets();
+      return index;
+    }
+    const prevHead = this._buckets[bucket];
+    if (prevHead === -1) {
+      if (this._touchedCount >= this._touchedBuckets.length) {
+        const grown = new Int32Array(this._touchedBuckets.length * 2);
+        grown.set(this._touchedBuckets);
+        this._touchedBuckets = grown;
+      }
+      this._touchedBuckets[this._touchedCount++] = bucket;
+    }
+    this._bucketOf[index] = bucket;
+    this._next[index] = prevHead;
+    this._buckets[bucket] = index;
+    return index;
+  }
+  growBuckets() {
+    const nextLen = this._buckets.length * 2;
+    const mask = nextLen - 1;
+    const buckets = new Int32Array(nextLen).fill(-1);
+    if (this._touchedBuckets.length < nextLen) {
+      this._touchedBuckets = new Int32Array(nextLen);
+    }
+    const touchedBuckets = this._touchedBuckets;
+    let touchedCount = 0;
+    const pointIds = this.pointIds;
+    const faceGroups = this.faceGroups;
+    const bucketOf = this._bucketOf;
+    const next = this._next;
+    for (let i = 0; i < this._size; i++) {
+      if (bucketOf[i] < 0) continue;
+      const b = (Math.imul(pointIds[i], 2654435761) ^ Math.imul(faceGroups[i], 2246822519)) & mask;
+      const prev = buckets[b];
+      if (prev === -1) {
+        touchedBuckets[touchedCount++] = b;
+      }
+      bucketOf[i] = b;
+      next[i] = prev;
+      buckets[b] = i;
+    }
+    this._buckets = buckets;
+    this._bucketMask = mask;
+    this._touchedCount = touchedCount;
+  }
+  growVertices(minLength) {
+    let nextLen = this.pointIds.length;
+    while (nextLen < minLength) nextLen *= 2;
+    const growU32 = (src) => {
+      const dst = new Uint32Array(nextLen);
+      dst.set(src);
+      return dst;
+    };
+    const growI16 = (src) => {
+      const dst = new Int16Array(nextLen);
+      dst.set(src);
+      return dst;
+    };
+    const growI32 = (src) => {
+      const dst = new Int32Array(nextLen);
+      dst.set(src);
+      return dst;
+    };
+    this.pointIds = growU32(this.pointIds);
+    this.normalX = growI16(this.normalX);
+    this.normalY = growI16(this.normalY);
+    this.normalZ = growI16(this.normalZ);
+    this.profileIds = growU32(this.profileIds);
+    this.faceGroups = growU32(this.faceGroups);
+    this._next = growI32(this._next);
+    this._bucketOf = growI32(this._bucketOf);
   }
 }
 class ShellChunkBoundary {
@@ -26729,77 +26907,778 @@ class ShellTopology {
   _shellProfile = new ShellProfile();
   _bigShellProfile = new BigShellProfile();
   _holesByProfile = /* @__PURE__ */ new Map();
+  _bbBytes = null;
+  _bbI32 = null;
+  _bbU16 = null;
+  _bbU32 = null;
   _faceGroups = null;
-  _faceNormals = [];
-  _pointsPerProfile = /* @__PURE__ */ new Map();
-  _shell;
+  _hasFaceGroups = false;
+  _hasHoles = false;
+  // Flat storage for outer profile point indices (avoids millions of Uint16Array wrappers).
+  _allIndices = new Uint32Array(1024);
+  _profileStarts = new Int32Array(257);
+  _faceNormals = new Float32Array(256 * 3);
+  _pointCounts = new Int32Array(256);
+  _pointOffsets = new Int32Array(257);
+  _pointCursor = new Int32Array(256);
+  _pointNormalState = new Int8Array(256);
+  _pointSmoothNormals = new Int16Array(256 * 3);
+  // Packed sequential incident face normals per point (eliminates random gathers).
+  _adjNormals = new Float32Array(512 * 3);
+  _pointDomain = 0;
+  _highDegNormals = /* @__PURE__ */ new Map();
+  _highDegBinMap = /* @__PURE__ */ new Map();
+  get hasHoles() {
+    return this._hasHoles;
+  }
+  get pointDomain() {
+    return this._pointDomain;
+  }
+  getProfileLength(profileId) {
+    return this._profileStarts[profileId + 1] - this._profileStarts[profileId];
+  }
+  _triPointIds = new Uint32Array(3);
+  _quadPointIds = new Uint32Array(4);
+  _outerVertexIds = new Uint16Array(256);
+  _outerContour = {
+    pointIds: EMPTY_UINT16,
+    vertexIds: void 0
+  };
+  _profileResult = {
+    outer: this._outerContour,
+    holes: EMPTY_CONTOURS
+  };
   setup(shell) {
-    this._shell = shell;
-    this._faceNormals.length = 0;
-    ShellUtils.getNormalsOfShellProfile(shell, this._faceNormals);
-    this._pointsPerProfile = ShellUtils.getPointsShell(shell);
+    if (this._highDegNormals.size > 0) {
+      this._highDegNormals.clear();
+    }
+    const isBig = shell.type() === ShellType.BIG;
+    const profileCount = isBig ? shell.bigProfilesLength() : shell.profilesLength();
+    const holesCount = isBig ? shell.bigHolesLength() : shell.holesLength();
+    const pointsLength = shell.pointsLength();
+    const points = pointsLength > 0 ? ShellUtils.getBuffer(shell) : EMPTY_FLOAT32$1;
     this._faceGroups = shell.profilesFaceIdsArray();
-    this.setupHoles(shell);
+    this._hasFaceGroups = this._faceGroups !== null && this._faceGroups.length > 0;
+    if (this._faceNormals.length < profileCount * 3) {
+      let len = this._faceNormals.length;
+      while (len < profileCount * 3) len *= 2;
+      this._faceNormals = new Float32Array(len);
+    }
+    if (this._profileStarts.length < profileCount + 1) {
+      let len = this._profileStarts.length;
+      while (len < profileCount + 1) len *= 2;
+      this._profileStarts = new Int32Array(len);
+    }
+    let maxPointId = pointsLength > 0 ? pointsLength - 1 : -1;
+    let totalOuterCorners = 0;
+    const faceNormals = this._faceNormals;
+    const profileStarts = this._profileStarts;
+    const tooFewPoints = pointsLength <= 2;
+    const bb = shell.bb;
+    let usedDirectPath = false;
+    if (bb && profileCount > 0 && IS_LITTLE_ENDIAN$1) {
+      const fieldOffset = bb.__offset(shell.bb_pos, isBig ? 10 : 4);
+      const bytes = bb.bytes();
+      if (fieldOffset && (bytes.byteOffset & 3) === 0) {
+        const vecStart = bb.__vector(shell.bb_pos + fieldOffset);
+        if ((vecStart & 3) === 0) {
+          usedDirectPath = true;
+          if (this._bbBytes !== bytes) {
+            this._bbBytes = bytes;
+            this._bbI32 = new Int32Array(
+              bytes.buffer,
+              bytes.byteOffset,
+              bytes.byteLength >> 2
+            );
+            this._bbU16 = new Uint16Array(
+              bytes.buffer,
+              bytes.byteOffset,
+              bytes.byteLength >> 1
+            );
+            this._bbU32 = new Uint32Array(
+              bytes.buffer,
+              bytes.byteOffset,
+              bytes.byteLength >> 2
+            );
+          }
+          const i32 = this._bbI32;
+          const u16 = this._bbU16;
+          const u32 = this._bbU32;
+          const baseIdx = vecStart >> 2;
+          let allIndices = this._allIndices;
+          for (let id = 0; id < profileCount; id++) {
+            profileStarts[id] = totalOuterCorners;
+            const elemPos = vecStart + (id << 2);
+            const tablePos = elemPos + i32[baseIdx + id];
+            const vtable = tablePos - i32[tablePos >> 2];
+            const vtableIdx = vtable >> 1;
+            let len = 0;
+            let dataByteStart = 0;
+            if (u16[vtableIdx] > 4) {
+              const fOff = u16[vtableIdx + 2];
+              if (fOff !== 0) {
+                const vecField = tablePos + fOff;
+                const vecHeader = vecField + i32[vecField >> 2];
+                len = i32[vecHeader >> 2];
+                dataByteStart = vecHeader + 4;
+              }
+            }
+            if (totalOuterCorners + len > allIndices.length) {
+              allIndices = this.growAllIndices(totalOuterCorners + len);
+            }
+            const normalOff = id * 3;
+            if (len === 3 && !tooFewPoints) {
+              let i0;
+              let i1;
+              let i2;
+              if (isBig) {
+                const s = dataByteStart >> 2;
+                i0 = u32[s];
+                i1 = u32[s + 1];
+                i2 = u32[s + 2];
+              } else {
+                const s = dataByteStart >> 1;
+                i0 = u16[s];
+                i1 = u16[s + 1];
+                i2 = u16[s + 2];
+              }
+              allIndices[totalOuterCorners] = i0;
+              allIndices[totalOuterCorners + 1] = i1;
+              allIndices[totalOuterCorners + 2] = i2;
+              if (i0 > maxPointId) maxPointId = i0;
+              if (i1 > maxPointId) maxPointId = i1;
+              if (i2 > maxPointId) maxPointId = i2;
+              const p0 = i0 * 3;
+              const p1 = i1 * 3;
+              const p2 = i2 * 3;
+              const x0 = points[p0];
+              const y0 = points[p0 + 1];
+              const z0 = points[p0 + 2];
+              const ax = points[p1] - x0;
+              const ay = points[p1 + 1] - y0;
+              const az = points[p1 + 2] - z0;
+              const bx = points[p2] - x0;
+              const by = points[p2 + 1] - y0;
+              const bz = points[p2 + 2] - z0;
+              const nx = ay * bz - az * by;
+              const ny = az * bx - ax * bz;
+              const nz = ax * by - ay * bx;
+              const inv = 1 / (Math.sqrt(nx * nx + ny * ny + nz * nz) || 1);
+              faceNormals[normalOff] = nx * inv;
+              faceNormals[normalOff + 1] = ny * inv;
+              faceNormals[normalOff + 2] = nz * inv;
+            } else {
+              if (isBig) {
+                const s = dataByteStart >> 2;
+                for (let k = 0; k < len; k++) {
+                  const pt = u32[s + k];
+                  allIndices[totalOuterCorners + k] = pt;
+                  if (pt > maxPointId) maxPointId = pt;
+                }
+              } else {
+                const s = dataByteStart >> 1;
+                for (let k = 0; k < len; k++) {
+                  const pt = u16[s + k];
+                  allIndices[totalOuterCorners + k] = pt;
+                  if (pt > maxPointId) maxPointId = pt;
+                }
+              }
+              if (tooFewPoints || len <= 2) {
+                faceNormals[normalOff] = 1;
+                faceNormals[normalOff + 1] = 0;
+                faceNormals[normalOff + 2] = 0;
+              } else {
+                let nx = 0;
+                let ny = 0;
+                let nz = 0;
+                for (let k = 0; k < len; k++) {
+                  const pt1 = allIndices[totalOuterCorners + k];
+                  const pt2 = allIndices[totalOuterCorners + (k + 1 < len ? k + 1 : 0)];
+                  const p1 = pt1 * 3;
+                  const p2 = pt2 * 3;
+                  const x1 = points[p1];
+                  const y1 = points[p1 + 1];
+                  const z1 = points[p1 + 2];
+                  const x2 = points[p2];
+                  const y2 = points[p2 + 1];
+                  const z2 = points[p2 + 2];
+                  nx += (y1 - y2) * (z1 + z2);
+                  ny += (z1 - z2) * (x1 + x2);
+                  nz += (x1 - x2) * (y1 + y2);
+                }
+                const inv = 1 / (Math.sqrt(nx * nx + ny * ny + nz * nz) || 1);
+                faceNormals[normalOff] = nx * inv;
+                faceNormals[normalOff + 1] = ny * inv;
+                faceNormals[normalOff + 2] = nz * inv;
+              }
+            }
+            totalOuterCorners += len;
+          }
+          profileStarts[profileCount] = totalOuterCorners;
+        }
+      }
+    }
+    if (!usedDirectPath) {
+      const tempProfile = isBig ? this._bigShellProfile : this._shellProfile;
+      let allIndices = this._allIndices;
+      for (let id = 0; id < profileCount; id++) {
+        profileStarts[id] = totalOuterCorners;
+        if (isBig) shell.bigProfiles(id, tempProfile);
+        else shell.profiles(id, tempProfile);
+        const indices = tempProfile.indicesArray() ?? EMPTY_UINT16;
+        const len = indices.length;
+        if (totalOuterCorners + len > allIndices.length) {
+          allIndices = this.growAllIndices(totalOuterCorners + len);
+        }
+        for (let k = 0; k < len; k++) {
+          const pt = indices[k];
+          allIndices[totalOuterCorners + k] = pt;
+          if (pt > maxPointId) maxPointId = pt;
+        }
+        const normalOff = id * 3;
+        if (tooFewPoints || len <= 2) {
+          faceNormals[normalOff] = 1;
+          faceNormals[normalOff + 1] = 0;
+          faceNormals[normalOff + 2] = 0;
+        } else if (len === 3) {
+          const p0 = indices[0] * 3;
+          const p1 = indices[1] * 3;
+          const p2 = indices[2] * 3;
+          const x0 = points[p0];
+          const y0 = points[p0 + 1];
+          const z0 = points[p0 + 2];
+          const ax = points[p1] - x0;
+          const ay = points[p1 + 1] - y0;
+          const az = points[p1 + 2] - z0;
+          const bx = points[p2] - x0;
+          const by = points[p2 + 1] - y0;
+          const bz = points[p2 + 2] - z0;
+          const nx = ay * bz - az * by;
+          const ny = az * bx - ax * bz;
+          const nz = ax * by - ay * bx;
+          const inv = 1 / (Math.sqrt(nx * nx + ny * ny + nz * nz) || 1);
+          faceNormals[normalOff] = nx * inv;
+          faceNormals[normalOff + 1] = ny * inv;
+          faceNormals[normalOff + 2] = nz * inv;
+        } else {
+          let nx = 0;
+          let ny = 0;
+          let nz = 0;
+          for (let i = 0; i < len; i++) {
+            const pt1 = indices[i];
+            const pt2 = indices[i + 1 < len ? i + 1 : 0];
+            const p1 = pt1 * 3;
+            const p2 = pt2 * 3;
+            const x1 = points[p1];
+            const y1 = points[p1 + 1];
+            const z1 = points[p1 + 2];
+            const x2 = points[p2];
+            const y2 = points[p2 + 1];
+            const z2 = points[p2 + 2];
+            nx += (y1 - y2) * (z1 + z2);
+            ny += (z1 - z2) * (x1 + x2);
+            nz += (x1 - x2) * (y1 + y2);
+          }
+          const inv = 1 / (Math.sqrt(nx * nx + ny * ny + nz * nz) || 1);
+          faceNormals[normalOff] = nx * inv;
+          faceNormals[normalOff + 1] = ny * inv;
+          faceNormals[normalOff + 2] = nz * inv;
+        }
+        totalOuterCorners += len;
+      }
+      profileStarts[profileCount] = totalOuterCorners;
+    }
+    let totalCorners = totalOuterCorners;
+    if (this._hasHoles) {
+      this._holesByProfile.clear();
+    }
+    this._hasHoles = holesCount > 0;
+    if (holesCount > 0) {
+      const tempHole = isBig ? this._bigShellHole : this._shellHole;
+      for (let holeId = 0; holeId < holesCount; holeId++) {
+        if (isBig) shell.bigHoles(holeId, tempHole);
+        else shell.holes(holeId, tempHole);
+        const profileId = tempHole.profileId();
+        const indices = tempHole.indicesArray() ?? EMPTY_UINT16;
+        totalCorners += indices.length;
+        for (let i = 0; i < indices.length; i++) {
+          const pt = indices[i];
+          if (pt > maxPointId) maxPointId = pt;
+        }
+        let holes = this._holesByProfile.get(profileId);
+        if (!holes) {
+          holes = [];
+          this._holesByProfile.set(profileId, holes);
+        }
+        holes.push(indices);
+      }
+    }
+    const domain = maxPointId + 1;
+    this._pointDomain = domain;
+    if (domain > 0) {
+      this.ensurePointCapacity(domain);
+      const neededNormals = totalCorners * 3;
+      if (this._adjNormals.length < neededNormals) {
+        let len = this._adjNormals.length;
+        while (len < neededNormals) len *= 2;
+        this._adjNormals = new Float32Array(len);
+      }
+      const counts = this._pointCounts;
+      counts.fill(0, 0, domain);
+      this._pointNormalState.fill(0, 0, domain);
+      const allIndices = this._allIndices;
+      for (let i = 0; i < totalOuterCorners; i++) {
+        counts[allIndices[i]]++;
+      }
+      if (holesCount > 0) {
+        for (const holes of this._holesByProfile.values()) {
+          for (let h = 0; h < holes.length; h++) {
+            const indices = holes[h];
+            for (let i = 0; i < indices.length; i++) {
+              counts[indices[i]]++;
+            }
+          }
+        }
+      }
+      const offsets = this._pointOffsets;
+      const cursor = this._pointCursor;
+      let sum = 0;
+      for (let pt = 0; pt < domain; pt++) {
+        offsets[pt] = sum;
+        cursor[pt] = sum;
+        sum += counts[pt];
+      }
+      offsets[domain] = sum;
+      const adjNormals = this._adjNormals;
+      for (let id = 0; id < profileCount; id++) {
+        const s = profileStarts[id];
+        const e = profileStarts[id + 1];
+        const fOff = id * 3;
+        const fnx = faceNormals[fOff];
+        const fny = faceNormals[fOff + 1];
+        const fnz = faceNormals[fOff + 2];
+        for (let i = s; i < e; i++) {
+          const pt = allIndices[i];
+          const dst = cursor[pt]++ * 3;
+          adjNormals[dst] = fnx;
+          adjNormals[dst + 1] = fny;
+          adjNormals[dst + 2] = fnz;
+        }
+      }
+      if (holesCount > 0) {
+        for (const [profileId, holes] of this._holesByProfile) {
+          const fOff = profileId * 3;
+          const fnx = faceNormals[fOff];
+          const fny = faceNormals[fOff + 1];
+          const fnz = faceNormals[fOff + 2];
+          for (let h = 0; h < holes.length; h++) {
+            const indices = holes[h];
+            for (let i = 0; i < indices.length; i++) {
+              const pt = indices[i];
+              const dst = cursor[pt]++ * 3;
+              adjNormals[dst] = fnx;
+              adjNormals[dst + 1] = fny;
+              adjNormals[dst + 2] = fnz;
+            }
+          }
+        }
+      }
+    }
+  }
+  /**
+   * Direct fast-path for hole-free triangle profiles: computes smooth normals,
+   * deduplicates the 3 vertices, and writes their indices straight into `out`.
+   */
+  indexTriangleInto(profileId, vertices, out, outOffset) {
+    const start = this._profileStarts[profileId];
+    const faceGroup = this._hasFaceGroups ? this._faceGroups[profileId] : profileId;
+    this.indexOuterRangeInto(
+      start,
+      3,
+      profileId,
+      faceGroup,
+      vertices,
+      out,
+      outOffset
+    );
   }
   get(profileId, vertices, collectVertexIds) {
-    const profile = this.getTempProfile();
-    ShellUtils.getProfile(this._shell, profileId, profile);
-    const outer = this.getContour(
-      profile.indicesArray() ?? new Uint16Array(),
+    const start = this._profileStarts[profileId];
+    const end = this._profileStarts[profileId + 1];
+    const len = end - start;
+    const faceGroup = this._hasFaceGroups ? this._faceGroups[profileId] : profileId;
+    const outerVertexIds = this.indexOuterRange(
+      start,
+      len,
       profileId,
+      faceGroup,
       vertices,
       collectVertexIds
     );
-    const holes = (this._holesByProfile.get(profileId) ?? []).map(
-      (indices) => this.getContour(indices, profileId, vertices, collectVertexIds)
-    );
-    return { outer, holes };
+    if (len === 3) {
+      const all = this._allIndices;
+      this._triPointIds[0] = all[start];
+      this._triPointIds[1] = all[start + 1];
+      this._triPointIds[2] = all[start + 2];
+      this._outerContour.pointIds = this._triPointIds;
+    } else if (len === 4) {
+      const all = this._allIndices;
+      this._quadPointIds[0] = all[start];
+      this._quadPointIds[1] = all[start + 1];
+      this._quadPointIds[2] = all[start + 2];
+      this._quadPointIds[3] = all[start + 3];
+      this._outerContour.pointIds = this._quadPointIds;
+    } else if (len === 0) {
+      this._outerContour.pointIds = EMPTY_UINT16;
+    } else {
+      this._outerContour.pointIds = this._allIndices.subarray(start, end);
+    }
+    this._outerContour.vertexIds = outerVertexIds;
+    if (!this._hasHoles) {
+      this._profileResult.holes = EMPTY_CONTOURS;
+      return this._profileResult;
+    }
+    const holeArrays = this._holesByProfile.get(profileId);
+    if (!holeArrays || holeArrays.length === 0) {
+      this._profileResult.holes = EMPTY_CONTOURS;
+      return this._profileResult;
+    }
+    const holes = new Array(holeArrays.length);
+    for (let h = 0; h < holeArrays.length; h++) {
+      const holeIndices = holeArrays[h];
+      holes[h] = {
+        pointIds: holeIndices,
+        vertexIds: this.indexContour(
+          holeIndices,
+          profileId,
+          faceGroup,
+          vertices,
+          collectVertexIds
+        )
+      };
+    }
+    this._profileResult.holes = holes;
+    return this._profileResult;
   }
-  setupHoles(shell) {
-    this._holesByProfile.clear();
-    const hole = this.getTempHole();
-    const count = ShellUtils.getHolesLength(shell);
-    for (let holeId = 0; holeId < count; holeId++) {
-      ShellUtils.getHole(shell, holeId, hole);
-      const profileId = hole.profileId();
-      let holes = this._holesByProfile.get(profileId);
-      if (!holes) {
-        holes = [];
-        this._holesByProfile.set(profileId, holes);
+  indexOuterRange(rangeStart, len, profileId, faceGroup, vertices, collectVertexIds) {
+    let vertexIds;
+    if (collectVertexIds) {
+      if (this._outerVertexIds.length < len) {
+        let nextLen = this._outerVertexIds.length;
+        while (nextLen < len) nextLen *= 2;
+        this._outerVertexIds = new Uint16Array(nextLen);
       }
-      holes.push(hole.indicesArray() ?? new Uint16Array());
+      vertexIds = this._outerVertexIds;
+    }
+    this.indexOuterRangeInto(
+      rangeStart,
+      len,
+      profileId,
+      faceGroup,
+      vertices,
+      vertexIds,
+      0
+    );
+    return vertexIds;
+  }
+  indexOuterRangeInto(rangeStart, len, profileId, faceGroup, vertices, vertexIds, outOffset) {
+    const allIndices = this._allIndices;
+    const faceNormals = this._faceNormals;
+    const profileNormalOff = profileId * 3;
+    const pnx = faceNormals[profileNormalOff];
+    const pny = faceNormals[profileNormalOff + 1];
+    const pnz = faceNormals[profileNormalOff + 2];
+    const pointOffsets = this._pointOffsets;
+    const adjNormals = this._adjNormals;
+    const pointDomain = this._pointDomain;
+    const pointState = this._pointNormalState;
+    const smoothNormals = this._pointSmoothNormals;
+    for (let index = 0; index < len; index++) {
+      const pt = allIndices[rangeStart + index];
+      let qx;
+      let qy;
+      let qz;
+      let useHash = false;
+      if (pt < pointDomain) {
+        const state = pointState[pt];
+        if (state === 1) {
+          const sOff = pt * 3;
+          qx = smoothNormals[sOff];
+          qy = smoothNormals[sOff + 1];
+          qz = smoothNormals[sOff + 2];
+          if (pointOffsets[pt + 1] - pointOffsets[pt] > 16) useHash = true;
+        } else if (state === -2) {
+          qx = pnx * normalizationValue | 0;
+          qy = pny * normalizationValue | 0;
+          qz = pnz * normalizationValue | 0;
+        } else {
+          const start = pointOffsets[pt];
+          const end = pointOffsets[pt + 1];
+          const deg = end - start;
+          if (deg <= 1) {
+            if (deg === 0) {
+              qx = normalizationValue;
+              qy = 0;
+              qz = 0;
+            } else {
+              const a3 = start * 3;
+              qx = adjNormals[a3] * normalizationValue | 0;
+              qy = adjNormals[a3 + 1] * normalizationValue | 0;
+              qz = adjNormals[a3 + 2] * normalizationValue | 0;
+            }
+          } else if (deg > 16) {
+            useHash = true;
+            const packed = this.getHighDegreeNormals(pt, start, end);
+            let nx = 0;
+            let ny = 0;
+            let nz = 0;
+            for (let k = 0; k < packed.length; k += 6) {
+              const rnx = packed[k];
+              const rny = packed[k + 1];
+              const rnz = packed[k + 2];
+              if (pnx * rnx + pny * rny + pnz * rnz <= FACE_THRESHOLD) continue;
+              nx += packed[k + 3];
+              ny += packed[k + 4];
+              nz += packed[k + 5];
+            }
+            const inv = 1 / (Math.sqrt(nx * nx + ny * ny + nz * nz) || 1);
+            qx = nx * inv * normalizationValue | 0;
+            qy = ny * inv * normalizationValue | 0;
+            qz = nz * inv * normalizationValue | 0;
+          } else if (state === -1) {
+            let nx = 0;
+            let ny = 0;
+            let nz = 0;
+            const end3 = end * 3;
+            for (let k3 = start * 3; k3 < end3; k3 += 3) {
+              const fnx = adjNormals[k3];
+              const fny = adjNormals[k3 + 1];
+              const fnz = adjNormals[k3 + 2];
+              if (pnx * fnx + pny * fny + pnz * fnz > FACE_THRESHOLD) {
+                nx += fnx;
+                ny += fny;
+                nz += fnz;
+              }
+            }
+            const inv = 1 / (Math.sqrt(nx * nx + ny * ny + nz * nz) || 1);
+            qx = nx * inv * normalizationValue | 0;
+            qy = ny * inv * normalizationValue | 0;
+            qz = nz * inv * normalizationValue | 0;
+          } else if (deg === 2) {
+            const a0 = start * 3;
+            const n0x = adjNormals[a0];
+            const n0y = adjNormals[a0 + 1];
+            const n0z = adjNormals[a0 + 2];
+            const n1x = adjNormals[a0 + 3];
+            const n1y = adjNormals[a0 + 4];
+            const n1z = adjNormals[a0 + 5];
+            if (n0x * n1x + n0y * n1y + n0z * n1z > FACE_THRESHOLD) {
+              const nx = n0x + n1x;
+              const ny = n0y + n1y;
+              const nz = n0z + n1z;
+              const inv = 1 / (Math.sqrt(nx * nx + ny * ny + nz * nz) || 1);
+              qx = nx * inv * normalizationValue | 0;
+              qy = ny * inv * normalizationValue | 0;
+              qz = nz * inv * normalizationValue | 0;
+              const sOff = pt * 3;
+              smoothNormals[sOff] = qx;
+              smoothNormals[sOff + 1] = qy;
+              smoothNormals[sOff + 2] = qz;
+              pointState[pt] = 1;
+            } else {
+              pointState[pt] = -2;
+              qx = pnx * normalizationValue | 0;
+              qy = pny * normalizationValue | 0;
+              qz = pnz * normalizationValue | 0;
+            }
+          } else {
+            const start3 = start * 3;
+            const end3 = end * 3;
+            const n0x = adjNormals[start3];
+            const n0y = adjNormals[start3 + 1];
+            const n0z = adjNormals[start3 + 2];
+            let sx = n0x;
+            let sy = n0y;
+            let sz = n0z;
+            let allSmooth = true;
+            let nx = 0;
+            let ny = 0;
+            let nz = 0;
+            if (pnx * n0x + pny * n0y + pnz * n0z > FACE_THRESHOLD) {
+              nx = n0x;
+              ny = n0y;
+              nz = n0z;
+            }
+            for (let k3 = start3 + 3; k3 < end3; k3 += 3) {
+              const fnx = adjNormals[k3];
+              const fny = adjNormals[k3 + 1];
+              const fnz = adjNormals[k3 + 2];
+              if (allSmooth) {
+                if (n0x * fnx + n0y * fny + n0z * fnz <= HALF_FACE_THRESHOLD) {
+                  allSmooth = false;
+                } else {
+                  sx += fnx;
+                  sy += fny;
+                  sz += fnz;
+                }
+              }
+              if (pnx * fnx + pny * fny + pnz * fnz > FACE_THRESHOLD) {
+                nx += fnx;
+                ny += fny;
+                nz += fnz;
+              }
+            }
+            if (allSmooth) {
+              const inv = 1 / (Math.sqrt(sx * sx + sy * sy + sz * sz) || 1);
+              qx = sx * inv * normalizationValue | 0;
+              qy = sy * inv * normalizationValue | 0;
+              qz = sz * inv * normalizationValue | 0;
+              const sOff = pt * 3;
+              smoothNormals[sOff] = qx;
+              smoothNormals[sOff + 1] = qy;
+              smoothNormals[sOff + 2] = qz;
+              pointState[pt] = 1;
+            } else {
+              pointState[pt] = -1;
+              const inv = 1 / (Math.sqrt(nx * nx + ny * ny + nz * nz) || 1);
+              qx = nx * inv * normalizationValue | 0;
+              qy = ny * inv * normalizationValue | 0;
+              qz = nz * inv * normalizationValue | 0;
+            }
+          }
+        }
+      } else {
+        qx = normalizationValue;
+        qy = 0;
+        qz = 0;
+      }
+      const vertexId = useHash ? vertices.add(pt, qx, qy, qz, profileId, faceGroup) : vertices.addDirect(pt, qx, qy, qz, profileId, faceGroup);
+      if (vertexIds) vertexIds[outOffset + index] = vertexId;
     }
   }
-  getContour(pointIds, profileId, vertices, collectVertexIds) {
-    const normals = ShellUtils.computeNormalsAvg(
-      pointIds,
-      profileId,
-      this._faceNormals,
-      this._pointsPerProfile
-    );
-    const faceGroup = this._faceGroups && this._faceGroups.length > 0 ? this._faceGroups[profileId] : profileId;
-    const vertexIds = collectVertexIds ? new Uint16Array(pointIds.length) : void 0;
-    for (let index = 0; index < pointIds.length; index++) {
-      const normalOffset = index * 3;
-      const vertexId = vertices.add(
-        pointIds[index],
-        normals[normalOffset],
-        normals[normalOffset + 1],
-        normals[normalOffset + 2],
-        profileId,
-        faceGroup
-      );
+  indexContour(pointIds, profileId, faceGroup, vertices, collectVertexIds) {
+    const len = pointIds.length;
+    const vertexIds = collectVertexIds ? new Uint16Array(len) : void 0;
+    const faceNormals = this._faceNormals;
+    const profileNormalOff = profileId * 3;
+    const pnx = faceNormals[profileNormalOff];
+    const pny = faceNormals[profileNormalOff + 1];
+    const pnz = faceNormals[profileNormalOff + 2];
+    const pointOffsets = this._pointOffsets;
+    const adjNormals = this._adjNormals;
+    const pointDomain = this._pointDomain;
+    for (let index = 0; index < len; index++) {
+      const pt = pointIds[index];
+      let nx = 0;
+      let ny = 0;
+      let nz = 0;
+      const start = pt < pointDomain ? pointOffsets[pt] : 0;
+      const end = pt < pointDomain ? pointOffsets[pt + 1] : 0;
+      const deg = end - start;
+      if (deg === 0) {
+        nx = 1;
+      } else if (deg === 1) {
+        const a3 = start * 3;
+        nx = adjNormals[a3];
+        ny = adjNormals[a3 + 1];
+        nz = adjNormals[a3 + 2];
+      } else if (deg > 16) {
+        const packed = this.getHighDegreeNormals(pt, start, end);
+        for (let k = 0; k < packed.length; k += 6) {
+          const rnx = packed[k];
+          const rny = packed[k + 1];
+          const rnz = packed[k + 2];
+          if (pnx * rnx + pny * rny + pnz * rnz <= FACE_THRESHOLD) continue;
+          nx += packed[k + 3];
+          ny += packed[k + 4];
+          nz += packed[k + 5];
+        }
+      } else {
+        const end3 = end * 3;
+        for (let k3 = start * 3; k3 < end3; k3 += 3) {
+          const fnx = adjNormals[k3];
+          const fny = adjNormals[k3 + 1];
+          const fnz = adjNormals[k3 + 2];
+          if (pnx * fnx + pny * fny + pnz * fnz <= FACE_THRESHOLD) continue;
+          nx += fnx;
+          ny += fny;
+          nz += fnz;
+        }
+      }
+      const inv = 1 / (Math.sqrt(nx * nx + ny * ny + nz * nz) || 1);
+      const qx = nx * inv * normalizationValue | 0;
+      const qy = ny * inv * normalizationValue | 0;
+      const qz = nz * inv * normalizationValue | 0;
+      const vertexId = deg > 16 ? vertices.add(pt, qx, qy, qz, profileId, faceGroup) : vertices.addDirect(pt, qx, qy, qz, profileId, faceGroup);
       if (vertexIds) vertexIds[index] = vertexId;
     }
-    return { pointIds, vertexIds };
+    return vertexIds;
   }
-  getTempProfile() {
-    if (this._shell.type() === ShellType.BIG) return this._bigShellProfile;
-    return this._shellProfile;
+  getHighDegreeNormals(pt, start, end) {
+    let packed = this._highDegNormals.get(pt);
+    if (packed) return packed;
+    const adjNormals = this._adjNormals;
+    const binMap = this._highDegBinMap;
+    binMap.clear();
+    const entries = [];
+    const end3 = end * 3;
+    for (let k3 = start * 3; k3 < end3; k3 += 3) {
+      const fnx = adjNormals[k3];
+      const fny = adjNormals[k3 + 1];
+      const fnz = adjNormals[k3 + 2];
+      const bx = Math.round(fnx * 1024) + 1024;
+      const by = Math.round(fny * 1024) + 1024;
+      const bz = Math.round(fnz * 1024) + 1024;
+      const key = bx * 16777216 + by * 4096 + bz;
+      const existing = binMap.get(key);
+      if (existing !== void 0) {
+        entries[existing + 3] += fnx;
+        entries[existing + 4] += fny;
+        entries[existing + 5] += fnz;
+      } else {
+        binMap.set(key, entries.length);
+        entries.push(fnx, fny, fnz, fnx, fny, fnz);
+      }
+    }
+    packed = Float64Array.from(entries);
+    this._highDegNormals.set(pt, packed);
+    if (packed.length === 6) {
+      const sx = packed[3];
+      const sy = packed[4];
+      const sz = packed[5];
+      const inv = 1 / (Math.sqrt(sx * sx + sy * sy + sz * sz) || 1);
+      const sOff = pt * 3;
+      this._pointSmoothNormals[sOff] = sx * inv * normalizationValue | 0;
+      this._pointSmoothNormals[sOff + 1] = sy * inv * normalizationValue | 0;
+      this._pointSmoothNormals[sOff + 2] = sz * inv * normalizationValue | 0;
+      this._pointNormalState[pt] = 1;
+    } else {
+      this._pointNormalState[pt] = -1;
+    }
+    return packed;
   }
-  getTempHole() {
-    if (this._shell.type() === ShellType.BIG) return this._bigShellHole;
-    return this._shellHole;
+  growAllIndices(minLength) {
+    let nextLen = this._allIndices.length;
+    while (nextLen < minLength) nextLen *= 2;
+    const grown = new Uint32Array(nextLen);
+    grown.set(this._allIndices);
+    this._allIndices = grown;
+    return grown;
+  }
+  ensurePointCapacity(domain) {
+    if (this._pointCounts.length < domain) {
+      let nextLen = this._pointCounts.length;
+      while (nextLen < domain) nextLen *= 2;
+      this._pointCounts = new Int32Array(nextLen);
+      this._pointCursor = new Int32Array(nextLen);
+      this._pointNormalState = new Int8Array(nextLen);
+      this._pointSmoothNormals = new Int16Array(nextLen * 3);
+    }
+    if (this._pointOffsets.length < domain + 1) {
+      let nextLen = this._pointOffsets.length;
+      while (nextLen < domain + 1) nextLen *= 2;
+      this._pointOffsets = new Int32Array(nextLen);
+    }
   }
 }
 class ShellTemplateConstructor {
@@ -27328,35 +28207,61 @@ function signedArea(data, start, end, dim, a, b) {
   }
   return sum;
 }
+const EMPTY_FLOAT32 = new Float32Array(0);
 class ShellConstructor {
   _topology = new ShellTopology();
   _vertices = new ShellVertexIndexer();
   _chunkBoundary = new ShellChunkBoundary();
-  _faceIdPerProfile = /* @__PURE__ */ new Map();
-  _quad = [
-    new Vector3(),
-    new Vector3(),
-    new Vector3(),
-    new Vector3()
-  ];
-  _edgeA = new Vector3();
-  _edgeB = new Vector3();
-  _edgeC = new Vector3();
-  _crossA = new Vector3();
-  _crossB = new Vector3();
   _polygonNormal = new Vector3();
+  _rawFaceColors = /* @__PURE__ */ new Map();
+  _faceIdPerProfile = new Uint32Array(256);
+  _polyPositions = new Float32Array(256 * 3);
+  _polyVertexIds = new Uint16Array(256);
+  _holeStarts = [];
   _tileData;
   _tileIndex = 0;
   _indexOffset = 0;
   construct(shell, meshData) {
     this._topology.setup(shell);
+    this._vertices.ensurePointCapacity(this._topology.pointDomain);
     this.getFaceIds(shell);
     this._tileIndex = 0;
     this.startBuffer(meshData);
-    const points = ShellUtils.getBuffer(shell);
+    const points = shell.pointsLength() > 0 ? ShellUtils.getBuffer(shell) : EMPTY_FLOAT32;
     const count = ShellUtils.getProfilesLength(shell);
+    const hasHoles = this._topology.hasHoles;
     for (let profileId = 0; profileId < count; profileId++) {
       const profileStartVertexCount = this._vertices.size;
+      if (!hasHoles && this._topology.getProfileLength(profileId) === 3) {
+        const indices = this._tileData.indexBuffer;
+        const off = this._indexOffset;
+        this._topology.indexTriangleInto(
+          profileId,
+          this._vertices,
+          indices,
+          off
+        );
+        if (this._chunkBoundary.shouldStartNewChunk(
+          profileStartVertexCount,
+          this._vertices.size
+        )) {
+          this._vertices.rollback(profileStartVertexCount);
+          this.finishBuffer(points);
+          this._tileIndex++;
+          this.startBuffer(meshData);
+          this._topology.indexTriangleInto(
+            profileId,
+            this._vertices,
+            this._tileData.indexBuffer,
+            this._indexOffset
+          );
+          this._chunkBoundary.assertProfileFits(this._vertices.size);
+          this._indexOffset += 3;
+        } else {
+          this._indexOffset = off + 3;
+        }
+        continue;
+      }
       let profile = this._topology.get(profileId, this._vertices, true);
       if (this._chunkBoundary.shouldStartNewChunk(
         profileStartVertexCount,
@@ -27376,40 +28281,58 @@ class ShellConstructor {
   }
   constructProfile(profile, points) {
     const hasHoles = profile.holes.length > 0;
+    const outerPointIds = profile.outer.pointIds;
     const outerVertexIds = profile.outer.vertexIds;
-    if (profile.outer.pointIds.length === 3 && !hasHoles) {
-      this.emitTriangle(
-        outerVertexIds[0],
-        outerVertexIds[1],
-        outerVertexIds[2]
-      );
+    if (outerPointIds.length === 3 && !hasHoles) {
+      const indices = this._tileData.indexBuffer;
+      const off = this._indexOffset;
+      indices[off] = outerVertexIds[0];
+      indices[off + 1] = outerVertexIds[1];
+      indices[off + 2] = outerVertexIds[2];
+      this._indexOffset = off + 3;
       return;
     }
-    if (profile.outer.pointIds.length === 4 && !hasHoles && this.isConvexQuad(profile.outer.pointIds, points)) {
-      this.emitTriangle(
-        outerVertexIds[0],
-        outerVertexIds[1],
-        outerVertexIds[3]
-      );
-      this.emitTriangle(
-        outerVertexIds[3],
-        outerVertexIds[1],
-        outerVertexIds[2]
-      );
+    if (outerPointIds.length === 4 && !hasHoles && this.isConvexQuad(outerPointIds, points)) {
+      const indices = this._tileData.indexBuffer;
+      const off = this._indexOffset;
+      const v0 = outerVertexIds[0];
+      const v1 = outerVertexIds[1];
+      const v2 = outerVertexIds[2];
+      const v3 = outerVertexIds[3];
+      indices[off] = v0;
+      indices[off + 1] = v1;
+      indices[off + 2] = v3;
+      indices[off + 3] = v3;
+      indices[off + 4] = v1;
+      indices[off + 5] = v2;
+      this._indexOffset = off + 6;
       return;
     }
     this.constructPolygon(profile, points);
   }
   constructPolygon(profile, points) {
     let pointCount = profile.outer.pointIds.length;
-    for (const hole of profile.holes) pointCount += hole.pointIds.length;
-    const positions = new Float32Array(pointCount * 3);
-    const vertexIds = new Uint16Array(pointCount);
+    for (let h = 0; h < profile.holes.length; h++) {
+      pointCount += profile.holes[h].pointIds.length;
+    }
+    if (this._polyPositions.length < pointCount * 3) {
+      let nextLen = this._polyPositions.length;
+      while (nextLen < pointCount * 3) nextLen *= 2;
+      this._polyPositions = new Float32Array(nextLen);
+    }
+    if (this._polyVertexIds.length < pointCount) {
+      let nextLen = this._polyVertexIds.length;
+      while (nextLen < pointCount) nextLen *= 2;
+      this._polyVertexIds = new Uint16Array(nextLen);
+    }
+    const positions = this._polyPositions.subarray(0, pointCount * 3);
+    const vertexIds = this._polyVertexIds;
     let pointOffset = 0;
     const copyContour = (contour) => {
+      const contourPointIds = contour.pointIds;
       const contourVertexIds = contour.vertexIds;
-      for (let index = 0; index < contour.pointIds.length; index++) {
-        const sourceOffset = contour.pointIds[index] * 3;
+      for (let index = 0; index < contourPointIds.length; index++) {
+        const sourceOffset = contourPointIds[index] * 3;
         const targetOffset = pointOffset * 3;
         positions[targetOffset] = points[sourceOffset];
         positions[targetOffset + 1] = points[sourceOffset + 1];
@@ -27419,17 +28342,18 @@ class ShellConstructor {
       }
     };
     copyContour(profile.outer);
-    for (const hole of profile.holes) {
-      copyContour(hole);
-    }
-    const holeStarts = [];
+    const holeStarts = this._holeStarts;
+    holeStarts.length = 0;
     let holeOffset = profile.outer.pointIds.length;
-    for (const hole of profile.holes) {
+    for (let h = 0; h < profile.holes.length; h++) {
+      const hole = profile.holes[h];
+      copyContour(hole);
       holeStarts.push(holeOffset);
       holeOffset += hole.pointIds.length;
     }
     this.computePolygonNormal(positions, profile.outer.pointIds.length);
     const dimensions = FaceUtils.getEarcutDimensions(this._polygonNormal);
+    const indices = this._tileData.indexBuffer;
     earcut(
       positions,
       holeStarts.length > 0 ? holeStarts : void 0,
@@ -27437,18 +28361,20 @@ class ShellConstructor {
       dimensions[0],
       dimensions[1],
       (first, second, third) => {
-        this.emitTriangle(
-          vertexIds[first],
-          vertexIds[second],
-          vertexIds[third]
-        );
+        const off = this._indexOffset;
+        indices[off] = vertexIds[first];
+        indices[off + 1] = vertexIds[second];
+        indices[off + 2] = vertexIds[third];
+        this._indexOffset = off + 3;
       }
     );
   }
   computePolygonNormal(positions, count) {
-    this._polygonNormal.set(0, 0, 0);
+    let nx = 0;
+    let ny = 0;
+    let nz = 0;
     for (let index = 0; index < count; index++) {
-      const next = (index + 1) % count;
+      const next = index + 1 < count ? index + 1 : 0;
       const currentOffset = index * 3;
       const nextOffset = next * 3;
       const x1 = positions[currentOffset];
@@ -27457,33 +28383,36 @@ class ShellConstructor {
       const y2 = positions[nextOffset + 1];
       const z1 = positions[currentOffset + 2];
       const z2 = positions[nextOffset + 2];
-      this._polygonNormal.x += (y1 - y2) * (z1 + z2);
-      this._polygonNormal.y += (z1 - z2) * (x1 + x2);
-      this._polygonNormal.z += (x1 - x2) * (y1 + y2);
+      nx += (y1 - y2) * (z1 + z2);
+      ny += (z1 - z2) * (x1 + x2);
+      nz += (x1 - x2) * (y1 + y2);
     }
-    this._polygonNormal.normalize();
+    this._polygonNormal.set(nx, ny, nz).normalize();
   }
   isConvexQuad(pointIds, points) {
-    for (let index = 0; index < 4; index++) {
-      const offset = pointIds[index] * 3;
-      this._quad[index].set(
-        points[offset],
-        points[offset + 1],
-        points[offset + 2]
-      );
-    }
-    this._edgeA.copy(this._quad[1]).sub(this._quad[0]);
-    this._edgeB.copy(this._quad[2]).sub(this._quad[0]);
-    this._edgeC.copy(this._quad[3]).sub(this._quad[0]);
-    this._crossA.crossVectors(this._edgeA, this._edgeB);
-    this._crossB.crossVectors(this._edgeB, this._edgeC);
-    return this._crossA.dot(this._crossB) > 0;
-  }
-  emitTriangle(first, second, third) {
-    const indices = this._tileData.indexBuffer;
-    indices[this._indexOffset++] = first;
-    indices[this._indexOffset++] = second;
-    indices[this._indexOffset++] = third;
+    const o0 = pointIds[0] * 3;
+    const o1 = pointIds[1] * 3;
+    const o2 = pointIds[2] * 3;
+    const o3 = pointIds[3] * 3;
+    const x0 = points[o0];
+    const y0 = points[o0 + 1];
+    const z0 = points[o0 + 2];
+    const ax = points[o1] - x0;
+    const ay = points[o1 + 1] - y0;
+    const az = points[o1 + 2] - z0;
+    const bx = points[o2] - x0;
+    const by = points[o2 + 1] - y0;
+    const bz = points[o2 + 2] - z0;
+    const cx = points[o3] - x0;
+    const cy = points[o3 + 1] - y0;
+    const cz = points[o3 + 2] - z0;
+    const cax = ay * bz - az * by;
+    const cay = az * bx - ax * bz;
+    const caz = ax * by - ay * bx;
+    const cbx = by * cz - bz * cy;
+    const cby = bz * cx - bx * cz;
+    const cbz = bx * cy - by * cx;
+    return cax * cbx + cay * cby + caz * cbz > 0;
   }
   startBuffer(bufferGeometries) {
     if (Array.isArray(bufferGeometries)) {
@@ -27492,54 +28421,68 @@ class ShellConstructor {
       this._tileData = bufferGeometries;
     }
     this._tileData.indexBuffer = new Uint16Array(this._tileData.indexCount);
-    this._tileData.positionBuffer = new Float32Array(
-      this._tileData.positionCount
-    );
-    this._tileData.normalBuffer = new Int16Array(this._tileData.normalCount);
-    this._tileData.faceIdBuffer = new Uint32Array(
-      this._tileData.positionCount / 3
-    );
     this._vertices.reset();
     this._indexOffset = 0;
   }
   finishBuffer(points) {
-    const positions = this._tileData.positionBuffer;
-    const normals = this._tileData.normalBuffer;
-    const faceIds = this._tileData.faceIdBuffer;
-    for (let index = 0; index < this._vertices.vertices.length; index++) {
-      const vertex = this._vertices.vertices[index];
-      const sourceOffset = vertex.pointId * 3;
+    const vertexCount = this._vertices.size;
+    const attrCount = vertexCount * 3;
+    this._tileData.positionCount = attrCount;
+    this._tileData.normalCount = attrCount;
+    this._tileData.exactCount = true;
+    const positions = new Float32Array(attrCount);
+    const normals = new Int16Array(attrCount);
+    const faceIds = new Uint32Array(vertexCount);
+    this._tileData.positionBuffer = positions;
+    this._tileData.normalBuffer = normals;
+    this._tileData.faceIdBuffer = faceIds;
+    const vPointIds = this._vertices.pointIds;
+    const vNormalX = this._vertices.normalX;
+    const vNormalY = this._vertices.normalY;
+    const vNormalZ = this._vertices.normalZ;
+    const vProfileIds = this._vertices.profileIds;
+    const faceIdPerProfile = this._faceIdPerProfile;
+    for (let index = 0; index < vertexCount; index++) {
+      const sourceOffset = vPointIds[index] * 3;
       const targetOffset = index * 3;
       positions[targetOffset] = points[sourceOffset];
       positions[targetOffset + 1] = points[sourceOffset + 1];
       positions[targetOffset + 2] = points[sourceOffset + 2];
-      normals[targetOffset] = vertex.normalX;
-      normals[targetOffset + 1] = vertex.normalY;
-      normals[targetOffset + 2] = vertex.normalZ;
-      faceIds[index] = this._faceIdPerProfile.get(vertex.profileId);
+      normals[targetOffset] = vNormalX[index];
+      normals[targetOffset + 1] = vNormalY[index];
+      normals[targetOffset + 2] = vNormalZ[index];
+      faceIds[index] = faceIdPerProfile[vProfileIds[index]];
     }
   }
   getNextFaceId() {
     const maxUint32 = 4294967295;
-    return Math.random() * maxUint32;
+    return Math.random() * maxUint32 >>> 0;
   }
   getFaceIds(shell) {
-    this._faceIdPerProfile.clear();
     const faceIds = shell.profilesFaceIdsArray();
-    const colors = /* @__PURE__ */ new Map();
+    const count = faceIds && faceIds.length > 0 ? faceIds.length : ShellUtils.getProfilesLength(shell);
+    if (this._faceIdPerProfile.length < count) {
+      let nextLen = this._faceIdPerProfile.length;
+      while (nextLen < count) nextLen *= 2;
+      this._faceIdPerProfile = new Uint32Array(nextLen);
+    }
+    const faceIdPerProfile = this._faceIdPerProfile;
     if (faceIds && faceIds.length > 0) {
+      const colors = this._rawFaceColors;
+      colors.clear();
       for (let profileId = 0; profileId < faceIds.length; profileId++) {
         const rawFaceId = faceIds[profileId];
-        if (!colors.has(rawFaceId)) {
-          colors.set(rawFaceId, this.getNextFaceId());
+        let color2 = colors.get(rawFaceId);
+        if (color2 === void 0) {
+          color2 = this.getNextFaceId();
+          colors.set(rawFaceId, color2);
         }
-        this._faceIdPerProfile.set(profileId, colors.get(rawFaceId));
+        faceIdPerProfile[profileId] = color2;
       }
       return;
     }
-    const count = ShellUtils.getProfilesLength(shell);
     for (let profileId = 0; profileId < count; profileId++) {
-      this._faceIdPerProfile.set(profileId, this.getNextFaceId());
+      faceIdPerProfile[profileId] = this.getNextFaceId();
     }
   }
 }
@@ -28039,12 +28982,33 @@ class ShellRenderLayoutOptimizer {
     }
   }
 }
+const IS_LITTLE_ENDIAN = new Uint16Array(new Uint8Array([1, 0]).buffer)[0] === 1;
+function cloneShellTemplate(template) {
+  if (!Array.isArray(template)) {
+    return { ...template };
+  }
+  const result = new Array(template.length);
+  for (let i = 0; i < template.length; i++) {
+    result[i] = { ...template[i] };
+  }
+  return result;
+}
 class VirtualShellManager extends VirtualMeshManager {
   _lodClass = LodClass.AABB;
   _objectClass = ObjectClass.SHELL;
   _representationClass = RepresentationClass.SHELL;
   _templates = new ShellTemplateConstructor();
   _constructor = new ShellConstructor();
+  _shellTemplates = [];
+  _shellProfile = new ShellProfile();
+  _bigShellProfile = new BigShellProfile();
+  _shellHole = new ShellHole();
+  _bigShellHole = new BigShellHole();
+  _holeCounts = new Int32Array(64);
+  _holeCorners = new Int32Array(64);
+  _bbBytes = null;
+  _bbI32 = null;
+  _bbU16 = null;
   _faceRaycaster = new ShellFaceRaycaster(this.meshes);
   _lineRaycaster = new ShellLineRaycaster(this.meshes);
   _pointRaycaster = new ShellPointRaycaster(this.meshes);
@@ -28059,8 +29023,27 @@ class VirtualShellManager extends VirtualMeshManager {
     await this._renderLayoutOptimizer?.prepare();
   }
   fetchMeshes(meshId, evenVoid) {
-    const mesh = this.getMesh(meshId, CurrentLod.GEOMETRY);
-    this.constructMesh(mesh, evenVoid, meshId);
+    if (!evenVoid) {
+      let template2 = this._shellTemplates[meshId];
+      if (template2 === void 0) {
+        const poly = ShellUtils.getShell(this.meshes, meshId);
+        template2 = this.fastMeshTemplate(poly);
+        this._shellTemplates[meshId] = template2;
+      }
+      return template2;
+    }
+    const cached = this.getCachedMesh(meshId, CurrentLod.GEOMETRY);
+    if (cached !== void 0) {
+      return cached;
+    }
+    let template = this._shellTemplates[meshId];
+    if (template === void 0) {
+      const poly = ShellUtils.getShell(this.meshes, meshId);
+      template = this.fastMeshTemplate(poly);
+      this._shellTemplates[meshId] = template;
+    }
+    const mesh = cloneShellTemplate(template);
+    this.constructMesh(mesh, true, meshId);
     return mesh;
   }
   newMeshTemplate(shell) {
@@ -28079,9 +29062,11 @@ class VirtualShellManager extends VirtualMeshManager {
     return this._pointRaycaster.pointRaycast(id, frustum);
   }
   setupTemplates() {
-    for (let i = 0, l = this.meshes.shellsLength(); i < l; i++) {
+    const length = this.meshes.shellsLength();
+    this._shellTemplates = new Array(length);
+    for (let i = 0; i < length; i++) {
       const poly = ShellUtils.getShell(this.meshes, i);
-      this.useMesh(i, this.newMeshTemplate(poly), CurrentLod.GEOMETRY);
+      this._shellTemplates[i] = this.fastMeshTemplate(poly);
     }
   }
   getRepresentation() {
@@ -28092,6 +29077,132 @@ class VirtualShellManager extends VirtualMeshManager {
   }
   getLodClass() {
     return this._lodClass;
+  }
+  fastMeshTemplate(shell) {
+    const isBig = shell.type() === ShellType.BIG;
+    const profileCount = isBig ? shell.bigProfilesLength() : shell.profilesLength();
+    if (profileCount === 0) {
+      return { objectClass: ObjectClass.SHELL };
+    }
+    const holesCount = isBig ? shell.bigHolesLength() : shell.holesLength();
+    let totalCorners = 0;
+    let totalTriangles = 0;
+    if (holesCount === 0) {
+      const bb = shell.bb;
+      if (bb) {
+        const fieldOffset = bb.__offset(shell.bb_pos, isBig ? 10 : 4);
+        if (fieldOffset) {
+          const vecStart = bb.__vector(shell.bb_pos + fieldOffset);
+          const bytes = bb.bytes();
+          if (IS_LITTLE_ENDIAN && (bytes.byteOffset & 3) === 0 && (vecStart & 3) === 0) {
+            if (this._bbBytes !== bytes) {
+              this._bbBytes = bytes;
+              this._bbI32 = new Int32Array(
+                bytes.buffer,
+                bytes.byteOffset,
+                bytes.byteLength >> 2
+              );
+              this._bbU16 = new Uint16Array(
+                bytes.buffer,
+                bytes.byteOffset,
+                bytes.byteLength >> 1
+              );
+            }
+            const i32 = this._bbI32;
+            const u16 = this._bbU16;
+            const baseIdx = vecStart >> 2;
+            for (let i = 0; i < profileCount; i++) {
+              const elemPos = vecStart + (i << 2);
+              const tablePos = elemPos + i32[baseIdx + i];
+              const vtable = tablePos - i32[tablePos >> 2];
+              const vtableIdx = vtable >> 1;
+              if (u16[vtableIdx] > 4) {
+                const fOff = u16[vtableIdx + 2];
+                if (fOff !== 0) {
+                  const vecField = tablePos + fOff;
+                  const len = i32[vecField + i32[vecField >> 2] >> 2];
+                  totalCorners += len;
+                  if (len > 2) totalTriangles += len - 2;
+                }
+              }
+            }
+          } else {
+            for (let i = 0; i < profileCount; i++) {
+              const elemPos = vecStart + (i << 2);
+              const tablePos = elemPos + bb.readInt32(elemPos);
+              const vtable = tablePos - bb.readInt32(tablePos);
+              const fOff = 4 < bb.readInt16(vtable) ? bb.readInt16(vtable + 4) : 0;
+              if (fOff !== 0) {
+                const vecField = tablePos + fOff;
+                const len = bb.readInt32(vecField + bb.readInt32(vecField));
+                totalCorners += len;
+                if (len > 2) totalTriangles += len - 2;
+              }
+            }
+          }
+        }
+      } else {
+        const tempProfile = isBig ? this._bigShellProfile : this._shellProfile;
+        for (let i = 0; i < profileCount; i++) {
+          if (isBig) shell.bigProfiles(i, tempProfile);
+          else shell.profiles(i, tempProfile);
+          const len = tempProfile.indicesLength();
+          totalCorners += len;
+          if (len > 2) totalTriangles += len - 2;
+        }
+      }
+    } else {
+      if (this._holeCounts.length < profileCount) {
+        let nextLen = this._holeCounts.length;
+        while (nextLen < profileCount) nextLen *= 2;
+        this._holeCounts = new Int32Array(nextLen);
+        this._holeCorners = new Int32Array(nextLen);
+      }
+      const holeCounts = this._holeCounts;
+      const holeCorners = this._holeCorners;
+      holeCounts.fill(0, 0, profileCount);
+      holeCorners.fill(0, 0, profileCount);
+      const tempHole = isBig ? this._bigShellHole : this._shellHole;
+      for (let h = 0; h < holesCount; h++) {
+        if (isBig) shell.bigHoles(h, tempHole);
+        else shell.holes(h, tempHole);
+        const pId = tempHole.profileId();
+        const len = tempHole.indicesLength();
+        if (pId >= 0 && pId < profileCount) {
+          holeCounts[pId]++;
+          holeCorners[pId] += len;
+        }
+      }
+      const tempProfile = isBig ? this._bigShellProfile : this._shellProfile;
+      for (let i = 0; i < profileCount; i++) {
+        if (isBig) shell.bigProfiles(i, tempProfile);
+        else shell.profiles(i, tempProfile);
+        const outerLen = tempProfile.indicesLength();
+        const hc = holeCounts[i];
+        if (hc === 0) {
+          totalCorners += outerLen;
+          if (outerLen > 2) totalTriangles += outerLen - 2;
+        } else {
+          const corners = outerLen + holeCorners[i];
+          totalCorners += corners;
+          totalTriangles += corners + (hc - 1) * 2;
+        }
+      }
+    }
+    if (totalTriangles === 0 && totalCorners === 0) {
+      return { objectClass: ObjectClass.SHELL };
+    }
+    if (totalCorners > limitOf2Bytes) {
+      return this._templates.newMeshTemplate(shell);
+    }
+    const template = {
+      objectClass: ObjectClass.SHELL,
+      indexCount: totalTriangles * 3,
+      positionCount: totalCorners * 3,
+      normalCount: totalCorners * 3,
+      exactCount: false
+    };
+    return template;
   }
   isVoidMesh(mesh) {
     if (!Array.isArray(mesh)) {
@@ -28104,6 +29215,14 @@ class VirtualShellManager extends VirtualMeshManager {
     if (!isVoid || !evenVoid) return;
     const shell = ShellUtils.getShell(this.meshes, meshId);
     this._constructor.construct(shell, mesh);
+    if (!Array.isArray(mesh)) {
+      const stored = this._shellTemplates[meshId];
+      if (stored && !Array.isArray(stored) && stored.exactCount === false) {
+        stored.positionCount = mesh.positionCount;
+        stored.normalCount = mesh.normalCount;
+        stored.exactCount = true;
+      }
+    }
     this.setupRenderLayouts(mesh);
     this.saveMesh(meshId, mesh, CurrentLod.GEOMETRY);
   }
@@ -31674,7 +32793,7 @@ class TileCache {
   setBudget(bytes) {
     TileCache.validateBytes(bytes);
     this._budget = bytes;
-    this.trim();
+    return this.trim() > 0;
   }
   retain(entry, bytes) {
     TileCache.validateBytes(bytes);
@@ -31699,11 +32818,14 @@ class TileCache {
     this._bytes = 0;
   }
   trim(limit = this._budget) {
+    let evicted = 0;
     while (this._bytes > limit) {
       const entry = this._entries.keys().next().value;
       this.remove(entry);
       this.evict(entry);
+      evicted++;
     }
+    return evicted;
   }
   static validateBytes(bytes) {
     if (!Number.isFinite(bytes) || bytes < 0) {
@@ -31851,7 +32973,7 @@ class VirtualTilesController {
   }
   /** Bounds only inactive geometry. Visible tiles are never cache victims. */
   setCacheBudget(bytes) {
-    this._cache.setBudget(bytes);
+    return this._cache.setBudget(bytes);
   }
   flushTileRequests() {
     return this._meshConnection.flush();
@@ -31891,14 +33013,20 @@ class VirtualTilesController {
       throwIfAborted?.();
     }
     const step = Math.max(1, Math.floor(this._sampleAmount / 20));
+    let lastYield = performance.now();
     for (let i = 0; i < this._sampleAmount; i++) {
       this.generateSampleInTiles(this._samplesDimensions[i]);
       if (i % step === 0) {
         onProgress?.(i / this._sampleAmount);
-        await new Promise((resolve) => setTimeout(resolve, 0));
-        throwIfAborted?.();
+        const now = performance.now();
+        if (i === 0 || now - lastYield >= 32) {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          throwIfAborted?.();
+          lastYield = performance.now();
+        }
       }
     }
+    throwIfAborted?.();
     this.setupTileVisibilityAndHighlight();
   }
   setupView(view) {
@@ -32119,12 +33247,6 @@ class VirtualTilesController {
     this.processSamplesDimension();
     this.fetchSampleLodSize();
   }
-  initSampleLod(id) {
-    this.fetchSampleAndRepresentation(id);
-    const mesh = this.fetchCurrentMesh();
-    this._sampleLodClass[id] = mesh.getLodClass();
-    this._sampleLodState[id] = CurrentLod.INVISIBLE;
-  }
   fetchSampleAndRepresentation(id) {
     this.meshes.samples(id, this._temp.sample);
     this.meshes.representations(
@@ -32141,10 +33263,15 @@ class VirtualTilesController {
     return this._materials[materialId];
   }
   fetchSampleLodSize() {
+    const lodSizes = this._boxes.lodSizesArray;
+    const reprClasses = this._boxes.representationClassesArray;
+    const shellRepr = this._shells.getRepresentation();
+    const shellLodClass = this._shells.getLodClass();
     for (let i = 0; i < this._sampleAmount; i++) {
-      this.initSampleLod(i);
-      TransformHelper.getBox(this._temp.representation, this._temp.box);
-      this._sampleLodSize[i] = BoxUtils.getWidth(this._temp.box);
+      const rClass = reprClasses[i];
+      this._sampleLodClass[i] = rClass === shellRepr ? shellLodClass : this._virtualMeshes.get(rClass).getLodClass();
+      this._sampleLodState[i] = CurrentLod.INVISIBLE;
+      this._sampleLodSize[i] = lodSizes[i];
     }
   }
   setupTileVisibilityAndHighlight() {
@@ -32252,14 +33379,87 @@ class VirtualTilesController {
     this._changedSamples++;
   }
   processSamplesDimension() {
-    for (let i = 0; i < this._sampleAmount; i++) {
-      this._samplesDimensions[i] = i;
+    const count = this._sampleAmount;
+    const indices = this._samplesDimensions;
+    const dims = this._boxes.dimensionsArray;
+    for (let i = 0; i < count; i++) {
+      indices[i] = i;
     }
-    this._samplesDimensions.sort((a, b) => {
-      const bDimension = this._boxes.dimensionOf(b);
-      const aDimension = this._boxes.dimensionOf(a);
-      return bDimension - aDimension;
-    });
+    if (count <= 1) return;
+    const stack = new Int32Array(128);
+    let sp = 0;
+    stack[sp++] = 0;
+    stack[sp++] = count - 1;
+    while (sp > 0) {
+      const right = stack[--sp];
+      const left = stack[--sp];
+      if (right - left <= 24) {
+        for (let i = left + 1; i <= right; i++) {
+          const key = indices[i];
+          const keyDim = dims[key];
+          let j = i - 1;
+          while (j >= left) {
+            const cur = indices[j];
+            const curDim = dims[cur];
+            if (curDim > keyDim || curDim === keyDim && cur < key) break;
+            indices[j + 1] = cur;
+            j--;
+          }
+          indices[j + 1] = key;
+        }
+        continue;
+      }
+      const mid = left + right >>> 1;
+      const a = indices[left];
+      const b = indices[mid];
+      const c = indices[right];
+      const da = dims[a];
+      const db = dims[b];
+      const dc = dims[c];
+      let pivotIdx = mid;
+      if ((da > db || da === db && a < b) !== (da > dc || da === dc && a < c)) {
+        pivotIdx = left;
+      } else if ((dc > db || dc === db && c < b) !== (dc > da || dc === da && c < a)) {
+        pivotIdx = right;
+      }
+      const pivot = indices[pivotIdx];
+      const pivotDim = dims[pivot];
+      indices[pivotIdx] = indices[right];
+      indices[right] = pivot;
+      let store = left;
+      for (let i = left; i < right; i++) {
+        const cur = indices[i];
+        const curDim = dims[cur];
+        if (curDim > pivotDim || curDim === pivotDim && cur < pivot) {
+          indices[i] = indices[store];
+          indices[store] = cur;
+          store++;
+        }
+      }
+      indices[right] = indices[store];
+      indices[store] = pivot;
+      const leftSize = store - 1 - left;
+      const rightSize = right - (store + 1);
+      if (leftSize > rightSize) {
+        if (leftSize > 0) {
+          stack[sp++] = left;
+          stack[sp++] = store - 1;
+        }
+        if (rightSize > 0) {
+          stack[sp++] = store + 1;
+          stack[sp++] = right;
+        }
+      } else {
+        if (rightSize > 0) {
+          stack[sp++] = store + 1;
+          stack[sp++] = right;
+        }
+        if (leftSize > 0) {
+          stack[sp++] = left;
+          stack[sp++] = store - 1;
+        }
+      }
+    }
   }
   setupViewPlanes() {
     this._virtualPlanes = [];
@@ -32353,31 +33553,108 @@ class VirtualTilesController {
     const faceIds = geometry.faceIdBuffer;
     const targetFaceIds = tile.faceIdBuffer;
     const matrix = this._temp.matrix.elements;
+    const m0 = matrix[0];
+    const m1 = matrix[1];
+    const m2 = matrix[2];
+    const m3 = matrix[3];
+    const m4 = matrix[4];
+    const m5 = matrix[5];
+    const m6 = matrix[6];
+    const m7 = matrix[7];
+    const m8 = matrix[8];
+    const m9 = matrix[9];
+    const m10 = matrix[10];
+    const m11 = matrix[11];
+    const m12 = matrix[12];
+    const m13 = matrix[13];
+    const m14 = matrix[14];
+    const m15 = matrix[15];
     const sampleOffset = sample.sample * 100;
-    for (let i = 0, oldVertex = 0; i < positions.length; i += 3, oldVertex++) {
-      const vertex = vertexStart + (oldToNewVertex ? oldToNewVertex[oldVertex] : oldVertex);
-      const offset = vertex * 3;
-      const x = positions[i];
-      const y = positions[i + 1];
-      const z = positions[i + 2];
-      const w = 1 / (matrix[3] * x + matrix[7] * y + matrix[11] * z + matrix[15]);
-      targetPositions[offset] = (matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12]) * w;
-      targetPositions[offset + 1] = (matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13]) * w;
-      targetPositions[offset + 2] = (matrix[2] * x + matrix[6] * y + matrix[10] * z + matrix[14]) * w;
-      if (targetNormals) {
-        const nx = normals[i];
-        const ny = normals[i + 1];
-        const nz = normals[i + 2];
-        const tx = matrix[0] * nx + matrix[4] * ny + matrix[8] * nz;
-        const ty = matrix[1] * nx + matrix[5] * ny + matrix[9] * nz;
-        const tz = matrix[2] * nx + matrix[6] * ny + matrix[10] * nz;
-        const inverseLength = 1 / (Math.sqrt(tx * tx + ty * ty + tz * tz) || 1);
-        targetNormals[offset] = tx * inverseLength * normalizationValue;
-        targetNormals[offset + 1] = ty * inverseLength * normalizationValue;
-        targetNormals[offset + 2] = tz * inverseLength * normalizationValue;
+    const posLen = positions.length;
+    const isAffine = m3 === 0 && m7 === 0 && m11 === 0 && m15 === 1;
+    const isTranslationOnly = isAffine && m0 === 1 && m5 === 1 && m10 === 1 && m1 === 0 && m2 === 0 && m4 === 0 && m6 === 0 && m8 === 0 && m9 === 0;
+    if (!oldToNewVertex && isTranslationOnly) {
+      const dstBase = vertexStart * 3;
+      if (m12 === 0 && m13 === 0 && m14 === 0) {
+        targetPositions.set(positions, dstBase);
+      } else {
+        for (let i = 0; i < posLen; i += 3) {
+          const offset = dstBase + i;
+          targetPositions[offset] = positions[i] + m12;
+          targetPositions[offset + 1] = positions[i + 1] + m13;
+          targetPositions[offset + 2] = positions[i + 2] + m14;
+        }
+      }
+      if (targetNormals && normals) {
+        for (let i = 0; i < posLen; i += 3) {
+          const nx = normals[i];
+          const ny = normals[i + 1];
+          const nz = normals[i + 2];
+          const inverseLength = 1 / (Math.sqrt(nx * nx + ny * ny + nz * nz) || 1);
+          const offset = dstBase + i;
+          targetNormals[offset] = nx * inverseLength * normalizationValue;
+          targetNormals[offset + 1] = ny * inverseLength * normalizationValue;
+          targetNormals[offset + 2] = nz * inverseLength * normalizationValue;
+        }
       }
       if (targetFaceIds && faceIds) {
-        targetFaceIds[vertex] = faceIds[oldVertex] + sampleOffset;
+        const vertCount = posLen / 3;
+        for (let v = 0; v < vertCount; v++) {
+          targetFaceIds[vertexStart + v] = faceIds[v] + sampleOffset;
+        }
+      }
+    } else if (!oldToNewVertex && isAffine) {
+      const dstBase = vertexStart * 3;
+      for (let i = 0, oldVertex = 0; i < posLen; i += 3, oldVertex++) {
+        const offset = dstBase + i;
+        const x = positions[i];
+        const y = positions[i + 1];
+        const z = positions[i + 2];
+        targetPositions[offset] = m0 * x + m4 * y + m8 * z + m12;
+        targetPositions[offset + 1] = m1 * x + m5 * y + m9 * z + m13;
+        targetPositions[offset + 2] = m2 * x + m6 * y + m10 * z + m14;
+        if (targetNormals) {
+          const nx = normals[i];
+          const ny = normals[i + 1];
+          const nz = normals[i + 2];
+          const tx = m0 * nx + m4 * ny + m8 * nz;
+          const ty = m1 * nx + m5 * ny + m9 * nz;
+          const tz = m2 * nx + m6 * ny + m10 * nz;
+          const inverseLength = 1 / (Math.sqrt(tx * tx + ty * ty + tz * tz) || 1);
+          targetNormals[offset] = tx * inverseLength * normalizationValue;
+          targetNormals[offset + 1] = ty * inverseLength * normalizationValue;
+          targetNormals[offset + 2] = tz * inverseLength * normalizationValue;
+        }
+        if (targetFaceIds && faceIds) {
+          targetFaceIds[vertexStart + oldVertex] = faceIds[oldVertex] + sampleOffset;
+        }
+      }
+    } else {
+      for (let i = 0, oldVertex = 0; i < posLen; i += 3, oldVertex++) {
+        const vertex = vertexStart + (oldToNewVertex ? oldToNewVertex[oldVertex] : oldVertex);
+        const offset = vertex * 3;
+        const x = positions[i];
+        const y = positions[i + 1];
+        const z = positions[i + 2];
+        const w = isAffine ? 1 : 1 / (m3 * x + m7 * y + m11 * z + m15);
+        targetPositions[offset] = (m0 * x + m4 * y + m8 * z + m12) * w;
+        targetPositions[offset + 1] = (m1 * x + m5 * y + m9 * z + m13) * w;
+        targetPositions[offset + 2] = (m2 * x + m6 * y + m10 * z + m14) * w;
+        if (targetNormals) {
+          const nx = normals[i];
+          const ny = normals[i + 1];
+          const nz = normals[i + 2];
+          const tx = m0 * nx + m4 * ny + m8 * nz;
+          const ty = m1 * nx + m5 * ny + m9 * nz;
+          const tz = m2 * nx + m6 * ny + m10 * nz;
+          const inverseLength = 1 / (Math.sqrt(tx * tx + ty * ty + tz * tz) || 1);
+          targetNormals[offset] = tx * inverseLength * normalizationValue;
+          targetNormals[offset + 1] = ty * inverseLength * normalizationValue;
+          targetNormals[offset + 2] = tz * inverseLength * normalizationValue;
+        }
+        if (targetFaceIds && faceIds) {
+          targetFaceIds[vertex] = faceIds[oldVertex] + sampleOffset;
+        }
       }
     }
     if (tile.indexBuffer) {
@@ -32570,7 +33847,7 @@ class VirtualTilesController {
     this._temp.sampleGeometry.material = this._materials[materialId];
     this._temp.sampleGeometry.transform = this._temp.transform;
     this._temp.sampleGeometry.aabb = this._temp.boundingBox;
-    delete this._temp.sampleGeometry.geometries;
+    this._temp.sampleGeometry.geometries = void 0;
     const reprIndex = this._temp.sample.representation();
     const reprId = this.meshes.representationIds(reprIndex);
     this._temp.sampleGeometry.representationId = reprId;
@@ -32639,6 +33916,7 @@ class VirtualTilesController {
     if (tile.notVirtual) this._tilesChanged.add(tileId);
   }
   tileCacheBytes(tile) {
+    if (tile.cacheBytes !== void 0) return tile.cacheBytes;
     const positions = tile.positionCount ?? 0;
     if (tile.objectClass === ObjectClass.LINE) {
       return positions * 4 + positions / 6 * 17 + 8 * 3 * 4 + 18;
@@ -32759,18 +34037,33 @@ class VirtualTilesController {
     return CurrentLod.GEOMETRY;
   }
   generateTileCode(sample, material, tile, lod) {
-    this._tileIdGenerator.reset();
-    this.processTileDataId(tile, material, lod);
-    const box = this.processTileSpatialId(sample, lod);
-    this.processTileDimensionId(box);
-    return this._tileIdGenerator.value;
-  }
-  processTileDataId(tile, material, lod) {
-    this._tileIdGenerator.compute(
-      tile.objectClass !== void 0 ? tile.objectClass : 0
-    );
-    this._tileIdGenerator.compute(material);
-    this._tileIdGenerator.compute(lod);
+    const gen = this._tileIdGenerator;
+    gen.reset();
+    gen.computeInt(tile.objectClass !== void 0 ? tile.objectClass : 0);
+    gen.computeInt(material);
+    gen.computeInt(lod);
+    const boxes = this._boxes.boxesArray;
+    const off = sample * 6;
+    const minX = boxes[off];
+    const minY = boxes[off + 1];
+    const minZ = boxes[off + 2];
+    const maxX = boxes[off + 3];
+    const maxY = boxes[off + 4];
+    const maxZ = boxes[off + 5];
+    const x = (minX + maxX) * 0.5;
+    const y = (minY + maxY) * 0.5;
+    const z = (minZ + maxZ) * 0.5;
+    const tileDimension = this.getTileDimension(lod);
+    gen.computeNumber(x - x % tileDimension);
+    gen.computeNumber(y - y % tileDimension);
+    gen.computeNumber(z - z % tileDimension);
+    const dx = maxX - minX;
+    const dy = maxY - minY;
+    const dz = maxZ - minZ;
+    const size = dx * dx + dy * dy + dz * dz;
+    const sizeCategory = size > this._params.mediumTileSize ? 2 : size > this._params.smallTileSize ? 1 : 0;
+    gen.computeInt(sizeCategory);
+    return gen.value;
   }
   deleteGeometry(tileId) {
     this._tiles.get(tileId)?.indexUpdatesBySample?.clear();
@@ -32780,6 +34073,7 @@ class VirtualTilesController {
       tileId
     });
   }
+  /** @internal */
   processTileSpatialId(sample, lod) {
     const box = this._boxes.get(sample);
     box.getCenter(this._temp.tileCenter);
@@ -32815,29 +34109,35 @@ class VirtualTilesController {
     }
     return tileDimension;
   }
-  processTileDimensionId(box) {
-    const sizeCategory = this.getTileDimensionClass(box);
-    this._tileIdGenerator.compute(sizeCategory);
-  }
   tileAppend(a, b, sample, id) {
     this.addBasicTileData(a, sample, id);
+    if (b.exactCount === false) a.exactLayout = false;
     this.tileAppendAttribute(a, b, "indexCount", false);
     this.tileAppendAttribute(a, b, "positionCount", false);
     this.tileAppendAttribute(a, b, "normalCount", false);
     this.tileAppendAttribute(a, b, "materialId", true);
   }
   putSampleInTiles(sample, material, tiles) {
+    if (!Array.isArray(tiles)) {
+      if (tiles.objectClass === ObjectClass.SHELL && !tiles.indexCount) {
+        return void 0;
+      }
+      const tileId = this.newTileId(sample, material, tiles);
+      const tile = this.getTileWhenSamplePut(tileId, tiles, material);
+      this.tileAppend(tile, tiles, sample, 0);
+      return tileId;
+    }
     let tileIds = void 0;
-    const onSamplePut = (tileData, id) => {
+    for (let id = 0; id < tiles.length; id++) {
+      const tileData = tiles[id];
       if (tileData.objectClass === ObjectClass.SHELL && !tileData.indexCount) {
-        return;
+        continue;
       }
       const tileId = this.newTileId(sample, material, tileData);
       tileIds = this.getTileIdsWhenSamplePut(tileIds, tileId);
       const tile = this.getTileWhenSamplePut(tileId, tileData, material);
       this.tileAppend(tile, tileData, sample, id);
-    };
-    MiscHelper.forEach(tiles, onSamplePut);
+    }
     return tileIds;
   }
   hasLodChanged(id, lod) {
@@ -32950,6 +34250,66 @@ class VirtualTilesController {
     return sample.geometries;
   }
   constructTile(tile) {
+    tile.optimizedLayoutBySample ??= /* @__PURE__ */ new Map();
+    tile.optimizedLayoutBySample.clear();
+    const isStart = !tile.location;
+    const needsExactShellLayout = tile.exactLayout === false;
+    if (needsExactShellLayout) {
+      tile.cacheBytes ??= this.tileCacheBytes(tile);
+      const fetchedGeometries = new Array(tile.sampleSpans.size);
+      let entryIndex = 0;
+      let totalPositionCount = 0;
+      let totalNormalCount = 0;
+      for (const [id, span] of tile.sampleSpans) {
+        this.fetchSampleAndRepresentation(id);
+        const mesh = this.fetchCurrentMesh();
+        const geoms = this.meshData(mesh, true, tile.lod);
+        fetchedGeometries[entryIndex++] = geoms;
+        const end = span.start + span.count;
+        for (let position = span.start; position < end; position++) {
+          const geom = this.getSampleGeometries(
+            { geometries: geoms },
+            tile.geometriesLocation[position]
+          );
+          tile.vertexLocation[position] = totalPositionCount / 3;
+          totalPositionCount += geom.positionCount;
+          totalNormalCount += geom.normalCount;
+        }
+      }
+      tile.positionCount = totalPositionCount;
+      tile.normalCount = totalNormalCount;
+      tile.exactLayout = true;
+      tile.positionBuffer = new Float32Array(tile.positionCount);
+      tile.usedMemory = tile.positionBuffer.byteLength;
+      this.setTileBuffer(tile, "index", true);
+      this.setTileBuffer(tile, "normal", false);
+      this.setTileShellBuffer(tile);
+      tile.faceIdBuffer = new Uint32Array(tile.positionCount / 3);
+      tile.usedMemory += tile.faceIdBuffer.byteLength;
+      entryIndex = 0;
+      for (const [id, span] of tile.sampleSpans) {
+        tile.optimizedLayoutBySample.set(
+          id,
+          this.shouldUseOptimizedLayout(tile, id)
+        );
+        this.fetchSampleAndRepresentation(id);
+        const sample = this.sampleTemplate(id);
+        sample.geometries = fetchedGeometries[entryIndex++];
+        if (sample.geometries) {
+          const end = span.start + span.count;
+          for (let position = span.start; position < end; position++) {
+            this.buildSampleInTile(
+              tile,
+              position,
+              sample,
+              isStart && position === span.start,
+              id
+            );
+          }
+        }
+      }
+      return;
+    }
     if (tile.positionBuffer === void 0) {
       tile.positionBuffer = new Float32Array(tile.positionCount);
       tile.usedMemory = tile.positionBuffer.byteLength;
@@ -32959,9 +34319,6 @@ class VirtualTilesController {
       tile.faceIdBuffer = new Uint32Array(tile.positionCount / 3);
       tile.usedMemory += tile.faceIdBuffer.byteLength;
     }
-    tile.optimizedLayoutBySample ??= /* @__PURE__ */ new Map();
-    tile.optimizedLayoutBySample.clear();
-    const isStart = !tile.location;
     for (const [id, span] of tile.sampleSpans) {
       tile.optimizedLayoutBySample.set(
         id,
@@ -33069,18 +34426,6 @@ class VirtualTilesController {
     const viewDimension = this.getViewDimension(distance);
     const screenDimension = dimension / viewDimension;
     return screenDimension * this._virtualView.viewSize;
-  }
-  getTileDimensionClass(box) {
-    const size = box.min.distanceToSquared(box.max);
-    const small = this._params.smallTileSize;
-    const medium = this._params.mediumTileSize;
-    if (size > medium) {
-      return 2;
-    }
-    if (size > small) {
-      return 1;
-    }
-    return 0;
   }
   getViewDimension(distance) {
     if (this._virtualView.orthogonalDimension) {
@@ -36151,8 +37496,12 @@ class VirtualPropertiesController {
   _model;
   _boxes;
   _localIdsToGeometryIds = /* @__PURE__ */ new Map();
+  _geometryIdsIndexed = false;
   _guidToLocalIdMap = /* @__PURE__ */ new Map();
-  _items = /* @__PURE__ */ new Map();
+  _localIdToGuidMap = /* @__PURE__ */ new Map();
+  _guidsIndexed = false;
+  _categoryByLocalId = /* @__PURE__ */ new Map();
+  _categoriesIndexed = false;
   _itemDataCache = /* @__PURE__ */ new Map();
   _itemDataConfig = {
     attributesDefault: true,
@@ -36164,46 +37513,80 @@ class VirtualPropertiesController {
     this._virtualModel = virtualModel;
     this._model = virtualModel.data;
     this._boxes = boxes;
-    this.preindexGeometryIds();
     if (config && config.extraRelations) {
       for (const extra of config.extraRelations) {
         const { category, relation, inverseName } = extra;
         this.addInverseRelation(category, relation, inverseName);
       }
     }
+  }
+  ensureGeometryIdsIndexed() {
+    if (this._geometryIdsIndexed) return;
+    this._geometryIdsIndexed = true;
+    const geometries = this._model.meshes();
+    if (!geometries) return;
+    const meshesItems = geometries.meshesItemsArray();
     const localIds = this._model.localIdsArray();
-    if (localIds) {
-      for (let i = 0; i < this._model.localIdsLength(); i++) {
-        const category = this._model.categories(i);
-        const localId = localIds[i];
-        let itemInfo = this._items.get(localId);
-        if (!itemInfo) {
-          itemInfo = {
-            category: null,
-            guid: null,
-            geometryIds: null,
-            attrs: null
-          };
-          this._items.set(localId, itemInfo);
+    if (meshesItems && localIds) {
+      const map = this._localIdsToGeometryIds;
+      for (let i = 0; i < meshesItems.length; i++) {
+        const localIdIndex = meshesItems[i];
+        if (localIdIndex >= localIds.length) continue;
+        const localId = localIds[localIdIndex];
+        let list = map.get(localId);
+        if (!list) {
+          list = [];
+          map.set(localId, list);
         }
-        itemInfo.category = category;
+        list.push(i);
       }
-      for (let i = 0; i < this._model.guidsItemsLength(); i++) {
+      return;
+    }
+    const length = geometries.meshesItemsLength();
+    for (let i = 0; i < length; i++) {
+      const localIdIndex = geometries.meshesItems(i);
+      const localId = this._model.localIds(localIdIndex);
+      if (localId === null) continue;
+      let list = this._localIdsToGeometryIds.get(localId);
+      if (!list) {
+        list = [];
+        this._localIdsToGeometryIds.set(localId, list);
+      }
+      list.push(i);
+    }
+  }
+  ensureCategoriesIndexed() {
+    if (this._categoriesIndexed) return;
+    this._categoriesIndexed = true;
+    const localIds = this._model.localIdsArray();
+    if (!localIds) return;
+    const map = this._categoryByLocalId;
+    const count = localIds.length;
+    for (let i = 0; i < count; i++) {
+      map.set(localIds[i], this._model.categories(i));
+    }
+  }
+  ensureGuidsIndexed() {
+    if (this._guidsIndexed) return;
+    this._guidsIndexed = true;
+    const guidsItems = this._model.guidsItemsArray();
+    const count = this._model.guidsItemsLength();
+    const guidToLocal = this._guidToLocalIdMap;
+    const localToGuid = this._localIdToGuidMap;
+    if (guidsItems) {
+      for (let i = 0; i < count; i++) {
+        const localId = guidsItems[i];
+        const guid = this._model.guids(i);
+        guidToLocal.set(guid, localId);
+        localToGuid.set(localId, guid);
+      }
+    } else {
+      for (let i = 0; i < count; i++) {
         const localId = this._model.guidsItems(i);
         if (localId === null) continue;
         const guid = this._model.guids(i);
-        this._guidToLocalIdMap.set(guid, localId);
-        let itemInfo = this._items.get(localId);
-        if (!itemInfo) {
-          itemInfo = {
-            category: null,
-            guid: null,
-            geometryIds: null,
-            attrs: null
-          };
-          this._items.set(localId, itemInfo);
-        }
-        itemInfo.guid = guid;
+        guidToLocal.set(guid, localId);
+        localToGuid.set(localId, guid);
       }
     }
   }
@@ -36286,6 +37669,10 @@ class VirtualPropertiesController {
     }
     return metadata.crs;
   }
+  getGeometryIdsForLocalId(localId) {
+    this.ensureGeometryIdsIndexed();
+    return this._localIdsToGeometryIds.get(localId);
+  }
   getItemIdsFromLocalIds(localIds) {
     if (!localIds) {
       const meshes = this._model.meshes();
@@ -36295,12 +37682,13 @@ class VirtualPropertiesController {
       for (let itemId = 0; itemId < count; itemId++) all[itemId] = itemId;
       return all;
     }
+    this.ensureGeometryIdsIndexed();
     const itemIds = [];
     for (const localId of localIds) {
       const found = this._localIdsToGeometryIds.get(localId);
       if (!found) continue;
-      for (const itemId of found) {
-        itemIds.push(itemId);
+      for (let i = 0; i < found.length; i++) {
+        itemIds.push(found[i]);
       }
     }
     return itemIds;
@@ -36321,15 +37709,35 @@ class VirtualPropertiesController {
     return result;
   }
   getBox(items, result) {
-    for (const itemId of items) {
-      const currentBoxesIds = this._boxes.sampleOf(itemId);
+    const boxes = this._boxes.boxesArray;
+    let minX = result.min.x;
+    let minY = result.min.y;
+    let minZ = result.min.z;
+    let maxX = result.max.x;
+    let maxY = result.max.y;
+    let maxZ = result.max.z;
+    for (let i = 0; i < items.length; i++) {
+      const currentBoxesIds = this._boxes.sampleOf(items[i]);
       if (currentBoxesIds) {
-        for (const currentBoxId of currentBoxesIds) {
-          const currentBox = this._boxes.get(currentBoxId);
-          result.union(currentBox);
+        for (let j = 0; j < currentBoxesIds.length; j++) {
+          const off = currentBoxesIds[j] * 6;
+          const x0 = boxes[off];
+          const y0 = boxes[off + 1];
+          const z0 = boxes[off + 2];
+          const x1 = boxes[off + 3];
+          const y1 = boxes[off + 4];
+          const z1 = boxes[off + 5];
+          if (x0 < minX) minX = x0;
+          if (y0 < minY) minY = y0;
+          if (z0 < minZ) minZ = z0;
+          if (x1 > maxX) maxX = x1;
+          if (y1 > maxY) maxY = y1;
+          if (z1 > maxZ) maxZ = z1;
         }
       }
     }
+    result.min.set(minX, minY, minZ);
+    result.max.set(maxX, maxY, maxZ);
   }
   getSpatialStructure() {
     if (this._spatialStructure) {
@@ -36365,11 +37773,12 @@ class VirtualPropertiesController {
     return Array.from(array);
   }
   getItemsCategories(ids) {
+    this.ensureCategoriesIndexed();
     const result = [];
     for (const id of ids) {
       const localId = this.convertToLocalId(id);
       if (localId === null) continue;
-      let category = this._items.get(localId)?.category ?? null;
+      let category = this._categoryByLocalId.get(localId) ?? null;
       if (category === null) {
         const created = this._virtualModel.requestIndex.first(
           localId,
@@ -36384,20 +37793,35 @@ class VirtualPropertiesController {
     return result;
   }
   getLocalIdsByGuids(guids) {
-    const result = [];
-    for (const guid of guids) {
-      const localId = this._guidToLocalIdMap.get(guid);
-      result.push(localId !== void 0 ? localId : null);
+    this.ensureGuidsIndexed();
+    const result = new Array(guids.length);
+    for (let i = 0; i < guids.length; i++) {
+      const localId = this._guidToLocalIdMap.get(guids[i]);
+      result[i] = localId !== void 0 ? localId : null;
     }
     return result;
   }
   getGuidsByLocalIds(localIds) {
-    const result = [];
-    for (const id of localIds) {
-      const guid = this._items.get(id)?.guid;
-      result.push(guid !== void 0 ? guid : null);
+    this.ensureGuidsIndexed();
+    const result = new Array(localIds.length);
+    for (let i = 0; i < localIds.length; i++) {
+      const guid = this._localIdToGuidMap.get(localIds[i]);
+      result[i] = guid !== void 0 ? guid : null;
     }
     return result;
+  }
+  getLocalIdsAndGuids() {
+    this.ensureGuidsIndexed();
+    const arr = this._model.localIdsArray();
+    if (!arr) return { localIds: new Uint32Array(0), guids: [] };
+    const localIds = new Uint32Array(arr);
+    const guids = new Array(localIds.length);
+    const map = this._localIdToGuidMap;
+    for (let i = 0; i < localIds.length; i++) {
+      const guid = map.get(localIds[i]);
+      guids[i] = guid !== void 0 ? guid : null;
+    }
+    return { localIds, guids };
   }
   getAttributeNames() {
     const names = /* @__PURE__ */ new Set();
@@ -36635,12 +38059,12 @@ class VirtualPropertiesController {
     if (this._itemDataCache.has(id)) {
       return this._itemDataCache.get(id);
     }
-    const localId = typeof id === "number" ? id : this._guidToLocalIdMap.get(id) ?? null;
+    const localId = typeof id === "number" ? id : (this.ensureGuidsIndexed(), this._guidToLocalIdMap.get(id) ?? null);
     if (localId === null || this._virtualModel.requestIndex.deletedItems.has(localId)) {
       return {};
     }
     const [category] = this.getItemsCategories([localId]);
-    const guid = typeof id === "string" ? id : this._items.get(id)?.guid ?? null;
+    const guid = typeof id === "string" ? id : (this.ensureGuidsIndexed(), this._localIdToGuidMap.get(id) ?? null);
     const data = {
       _category: { value: category },
       _localId: { value: localId },
@@ -36827,7 +38251,7 @@ class VirtualPropertiesController {
       for (let index = 0; index < length; index++) {
         const currentCategory = this._model.categories(index);
         if (!currentCategory) continue;
-        const localId = this._model.localIds(index);
+        const localId = arr ? arr[index] : this._model.localIds(index);
         let ids = map.get(currentCategory);
         if (!ids) {
           ids = [];
@@ -37111,22 +38535,10 @@ class VirtualPropertiesController {
     }
     return tree;
   }
-  preindexGeometryIds() {
-    const geometries = this._model.meshes();
-    const length = geometries.meshesItemsLength();
-    for (let i = 0; i < length; i++) {
-      const localIdIndex = geometries.meshesItems(i);
-      const localId = this._model.localIds(localIdIndex);
-      if (localId === null) continue;
-      if (!this._localIdsToGeometryIds.has(localId)) {
-        this._localIdsToGeometryIds.set(localId, []);
-      }
-      this._localIdsToGeometryIds.get(localId).push(i);
-    }
-  }
   convertToLocalId(id) {
     const isLocalId = typeof id === "number";
     if (isLocalId) return id;
+    this.ensureGuidsIndexed();
     const localId = this._guidToLocalIdMap.get(id);
     if (localId === void 0) return null;
     return localId;
@@ -37569,463 +38981,26 @@ class VirtualIndexesController {
     return map;
   }
 }
-class VirtualBox {
-  _dataBuffer;
-  _dataPosition;
-  static _data = {
-    size: 6,
-    defaultPosition: 0,
-    min: {
-      x: 0,
-      y: 2,
-      z: 4
-    },
-    max: {
-      x: 1,
-      y: 3,
-      z: 5
-    },
-    coords: ["x", "y", "z"],
-    points: ["min", "max"]
-  };
-  constructor(position, data) {
-    this._dataBuffer = data || this.getDefaultData();
-    this._dataPosition = position || VirtualBox._data.defaultPosition;
-  }
-  set(values) {
-    let counter = 0;
-    for (const point of VirtualBox._data.points) {
-      for (const coord of VirtualBox._data.coords) {
-        const position = this.getPosition(coord, point);
-        const result = values[counter++];
-        this.setValue(position, result);
-      }
-    }
-  }
-  get(coord, point) {
-    const position = this.getPosition(coord, point);
-    return this._dataBuffer[position];
-  }
-  clone(box) {
-    for (const point of VirtualBox._data.points) {
-      for (const coord of VirtualBox._data.coords) {
-        const position = this.getPosition(coord, point);
-        const result = box.get(coord, point);
-        this.setValue(position, result);
-      }
-    }
-  }
-  combine(box1, box2) {
-    for (const point of VirtualBox._data.points) {
-      for (const coord of VirtualBox._data.coords) {
-        this.save(coord, point, box1, box2);
-      }
-    }
-  }
-  setValue(position, value) {
-    this._dataBuffer[position] = value;
-  }
-  getDefaultData() {
-    return new Float64Array(VirtualBox._data.size);
-  }
-  getPosition(coord, point) {
-    const coordPosition = VirtualBox._data[point][coord];
-    return coordPosition + this._dataPosition;
-  }
-  save(coord, point, first, second) {
-    const position = this.getPosition(coord, point);
-    const data1 = first.get(coord, point);
-    const data2 = second.get(coord, point);
-    const result = Math[point](data1, data2);
-    this.setValue(position, result);
-  }
-}
-class VirtualSpatialPoint {
-  box;
-  data = 0;
-  static _data = {
-    threshold: 0,
-    factor: -1
-  };
-  constructor(position, data) {
-    this.box = new VirtualBox(position, data);
-  }
-  get size() {
-    return this.data * VirtualSpatialPoint._data.factor;
-  }
-  get isPoint() {
-    return this.data >= VirtualSpatialPoint._data.threshold;
-  }
-  transform(size, box, group) {
-    if (!group) {
-      size *= VirtualSpatialPoint._data.factor;
-    }
-    this.data = size;
-    this.box.clone(box);
-  }
-}
-class VirtualBoxCompressor {
+class VirtualBoxStructure {
   _boxes;
-  _min = new Vector3();
-  _max = new Vector3();
+  _nodeBoxes;
+  _nodeData;
+  _nodeCount = 0;
+  _tempBox = new Box3();
+  _planeData = new Float64Array(48);
   constructor(boxes) {
     this._boxes = boxes;
+    this.initData();
   }
-  inflate(bounds) {
-    const offset = this._boxes.fullBox.min;
-    const min = this.getVector(bounds, offset, "min");
-    const max = this.getVector(bounds, offset, "max");
-    return new Box3(min, max);
-  }
-  deflate(bounds, result) {
-    this.read(bounds);
-    const data = [];
-    data.push(this._min.x, this._min.y, this._min.z);
-    data.push(this._max.x, this._max.y, this._max.z);
-    result.set(data);
-  }
-  getVector(bounds, offset, value) {
-    const x = bounds.get("x", value) + offset.x;
-    const y = bounds.get("y", value) + offset.y;
-    const z = bounds.get("z", value) + offset.z;
-    return new Vector3(x, y, z);
-  }
-  read(bounds) {
-    const { min } = this._boxes.fullBox;
-    this._min.subVectors(bounds.min, min);
-    this._max.subVectors(bounds.max, min);
-  }
-}
-class VirtualBoxCollider {
-  _data;
-  _compressor;
-  constructor(compressor, data) {
-    this._data = data;
-    this._compressor = compressor;
-  }
-  frustumCollide(bounds, frustum, fullyIncluded = false) {
-    const planes = this.getFrustumPlanes(frustum, bounds);
-    const onCollide = this.getFrustumOnCollide(planes);
-    const onIncludes = this.getFrustumOnIncludes(planes);
-    const onSeen = this.newDefaultCallback(true);
-    return this.collide(onCollide, onIncludes, onSeen, fullyIncluded);
-  }
-  /**
-   * Marks every point whose box does NOT touch the given frustum (plus
-   * optional clipping planes) with 1 in `mask`, and every candidate
-   * with 0. Same traversal and plane semantics as {@link frustumCollide},
-   * but writes into a caller-owned mask instead of allocating a result
-   * array — the culling hot path calls this on every view change, and
-   * with everything on screen a result array would hold every sample.
-   */
-  frustumFillOutsideMask(bounds, frustum, mask) {
-    mask.fill(1);
-    const planes = this.getFrustumPlanes(frustum, bounds);
-    const onCollide = this.getFrustumOnCollide(planes);
-    const onIncludes = this.getFrustumOnIncludes(planes);
-    const onSeen = this.newDefaultCallback(true);
-    this.traverse(onCollide, onIncludes, onSeen, (data) => {
-      mask[data] = 0;
-    });
-  }
-  rayCollide(bounds, ray) {
-    const onCollide = this.getRayOnCollide(ray);
-    const onIncludes = this.newDefaultCallback(false);
-    const onSeen = this.getRayOnSeen(bounds);
-    return this.collide(onCollide, onIncludes, onSeen);
-  }
-  getPointData(position) {
-    const point = this.getPoint(position);
-    return point.data;
-  }
-  getBounds(position) {
-    const point = this.getPoint(position);
-    return this._compressor.inflate(point.box);
-  }
-  isPoint(position) {
-    const point = this.getPoint(position);
-    return point.isPoint;
-  }
-  newDefaultCallback(value) {
-    return (_args) => value;
-  }
-  groupSize(position) {
-    const point = this.getPoint(position);
-    return point.size;
-  }
-  getPoint(position) {
-    return this._data.points[position];
-  }
-  getRayOnSeen(bounds) {
-    let onSeen = this.newDefaultCallback(true);
-    const boundsExists = bounds?.length > 0;
-    if (boundsExists) {
-      onSeen = (box) => {
-        return CameraUtils.collides(box, bounds);
-      };
-    }
-    return onSeen;
-  }
-  getRayOnCollide(beam) {
-    return (box) => {
-      return beam.intersectsBox(box);
-    };
-  }
-  collide(onCollide, onIncludes, onSeen, fullyIncluded = false) {
+  collideFrustum(bounds, frustum, fullyIncluded = false) {
+    const planeCount = this.packPlanes(frustum.planes, bounds);
     const result = [];
-    this.traverse(onCollide, onIncludes, onSeen, (data, includes) => {
+    this.traversePlanes(planeCount, (data, includes) => {
       if (!fullyIncluded || includes) {
         result.push(data);
       }
     });
     return result;
-  }
-  // Shared hierarchy walk: groups whose box misses the query are skipped
-  // wholesale, fully-included groups collect their leaves without further
-  // box tests, and each surviving leaf is handed to `onLeaf` together
-  // with whether it sits in a fully-included group.
-  traverse(onCollide, onIncludes, onSeen, onLeaf) {
-    const pointAmount = this._data.points.length;
-    let currentPosition = 0;
-    const addAllPoints = (bound, includes) => {
-      const finalPosition = currentPosition + this.groupSize(currentPosition);
-      for (; currentPosition < finalPosition; currentPosition++) {
-        const isPoint = this.isPoint(currentPosition);
-        if (isPoint && onSeen(bound)) {
-          onLeaf(this.getPointData(currentPosition), includes);
-        }
-      }
-    };
-    const processCollisions = () => {
-      const bound = this.getBounds(currentPosition);
-      const includes = onIncludes(bound);
-      const isPoint = this.isPoint(currentPosition);
-      const collides = includes || onCollide(bound);
-      if (isPoint && collides && onSeen(bound)) {
-        onLeaf(this.getPointData(currentPosition), includes);
-      }
-      if (collides || isPoint) {
-        currentPosition++;
-        if (includes && !isPoint) {
-          addAllPoints(bound, includes);
-        }
-      } else {
-        currentPosition += this.groupSize(currentPosition);
-      }
-    };
-    while (currentPosition < pointAmount) {
-      processCollisions();
-    }
-  }
-  getFrustumOnIncludes(planes) {
-    return (box) => {
-      return CameraUtils.isIncluded(box, planes);
-    };
-  }
-  getFrustumOnCollide(planes) {
-    return (box) => {
-      return CameraUtils.collides(box, planes);
-    };
-  }
-  getFrustumPlanes(frustum, bounds) {
-    const planes = [];
-    for (const plane of frustum.planes) {
-      planes.push(plane);
-    }
-    if (bounds) {
-      for (const plane of bounds) {
-        planes.push(plane);
-      }
-    }
-    return planes;
-  }
-}
-class VirtualBoxSorter {
-  _boxes;
-  _total = new Vector3();
-  _change = new Vector3();
-  _average = new Vector3();
-  _tempCenterVector = new Vector3();
-  _tempVectors = {
-    x: new Vector3(),
-    y: new Vector3(),
-    z: new Vector3()
-  };
-  constructor(boxes) {
-    this._boxes = boxes;
-  }
-  sort(dataBuffer, a, b) {
-    this.average(this._average, dataBuffer, a, b);
-    this.getDataToTotal(a, b, dataBuffer);
-    let result = this.anySort(a, b, dataBuffer);
-    result = this.adjust(b, a, result);
-    return Math.round(result);
-  }
-  anySort(a, b, dataBuffer) {
-    if (this._total.x > this._total.y) {
-      if (this._total.x > this._total.z) {
-        return this.sortDim("x", this._average.x, a, b, dataBuffer);
-      }
-      return this.sortDim("z", this._average.z, a, b, dataBuffer);
-    }
-    if (this._total.y > this._total.z) {
-      return this.sortDim("y", this._average.y, a, b, dataBuffer);
-    }
-    return this.sortDim("z", this._average.z, a, b, dataBuffer);
-  }
-  getDataToTotal(a, b, dataBuffer) {
-    this._total.set(0, 0, 0);
-    for (let i = a; i < b; i++) {
-      const box = this._boxes.get(dataBuffer[i]);
-      box.getCenter(this._change).sub(this._average);
-      const deltaSquared = this._change.multiply(this._change);
-      this._total.add(deltaSquared);
-    }
-  }
-  sortDim(dimension, threshold, first, second, elements) {
-    let position = first;
-    for (let i = first; i < second; i++) {
-      const value = this.getValue(elements, i, dimension);
-      if (value > threshold) {
-        this.exchange(i, position, elements);
-        position++;
-      }
-    }
-    return position;
-  }
-  exchange(first, second, elements) {
-    const value = elements[first];
-    elements[first] = elements[second];
-    elements[second] = value;
-  }
-  getValue(elements, i, dimension) {
-    const box = this.getBox(elements, i);
-    const vector = this._tempVectors[dimension];
-    const value = box.getCenter(vector)[dimension];
-    return value;
-  }
-  average(result, elements, first, second) {
-    const box = this.getBox(elements, first);
-    box.getCenter(result);
-    this.aggregate(first, second, elements, box, result);
-    return result.divideScalar(second - first);
-  }
-  aggregate(first, second, elements, box, result) {
-    for (let i = first + 1; i < second; i++) {
-      const current = elements[i];
-      box = this._boxes.get(current);
-      const center = box.getCenter(this._tempCenterVector);
-      result.add(center);
-    }
-  }
-  adjust(b, a, result) {
-    const correction = (a + b) / 2;
-    const diff = b - a;
-    const factor = diff / 3;
-    if (result <= a + factor) {
-      result = correction;
-    } else if (result >= b - 1 - factor) {
-      result = correction;
-    }
-    return result;
-  }
-  getBox(elements, index) {
-    const selected = elements[index];
-    return this._boxes.get(selected);
-  }
-}
-class VirtualBoxMaker {
-  _data;
-  _compressor;
-  _boxes;
-  _sorter;
-  constructor(boxes, compressor, data) {
-    this._data = data;
-    this._compressor = compressor;
-    this._boxes = boxes;
-    this._sorter = new VirtualBoxSorter(boxes);
-  }
-  make(data, bounds, a = 0, b = 0, size = 0, result = 0) {
-    const distance = a - b;
-    if (distance === 1) {
-      return this.makePoint(data, b, bounds, result);
-    }
-    if (distance === 2) {
-      return this.makeGroup3(result, data, b, bounds);
-    }
-    return this.makeGroup(size, data, b, a, result, bounds);
-  }
-  makeGroup3(position, data, b, bounds) {
-    const box1 = this.makeBox(position + 1, data, b);
-    const box2 = this.makeBox(position + 2, data, b + 1);
-    bounds.combine(box1, box2);
-    this.newGroup(position, 3, bounds);
-    return 3;
-  }
-  makeGroup(size, data, b, a, position, bounds) {
-    const lim1 = this._data.limits.primary[size];
-    const lim2 = this._data.limits.secondary[size];
-    const frontier = this._sorter.sort(data, b, a);
-    const size1 = this.make(data, lim1, frontier, b, size + 1, position + 1);
-    const result2 = position + size1 + 1;
-    const size2 = this.make(data, lim2, a, frontier, size + 1, result2);
-    bounds.combine(lim1, lim2);
-    const newSize = size1 + size2 + 1;
-    this.newGroup(position, newSize, bounds);
-    return newSize;
-  }
-  makeBox(position, data, b) {
-    const box = this._data.points[position].box;
-    const boxPosition = data[b];
-    const boxData = this._boxes.get(boxPosition);
-    this._compressor.deflate(boxData, box);
-    this.set(position, boxPosition);
-    return box;
-  }
-  makePoint(data, b, bounds, position) {
-    const box = this._boxes.get(data[b]);
-    this._compressor.deflate(box, bounds);
-    this.newPoint(position, data[b], bounds);
-    return 1;
-  }
-  newGroup(position, size, bounds) {
-    const point = this.get(position);
-    point.transform(size, bounds, false);
-  }
-  get(position) {
-    return this._data.points[position];
-  }
-  newPoint(position, value, bounds) {
-    const point = this.get(position);
-    point.transform(value, bounds, true);
-  }
-  set(position, data) {
-    const point = this.get(position);
-    point.data = data;
-  }
-}
-class VirtualBoxStructure {
-  static _boxSize = 6;
-  static _limitThreshold = 32;
-  _compressor;
-  _collider;
-  _maker;
-  _data;
-  _boxes;
-  constructor(boxes) {
-    this._boxes = boxes;
-    this._compressor = new VirtualBoxCompressor(boxes);
-    this._data = this.getData();
-    this._collider = new VirtualBoxCollider(this._compressor, this._data);
-    this._maker = new VirtualBoxMaker(
-      this._boxes,
-      this._compressor,
-      this._data
-    );
-    this.initData();
-  }
-  collideFrustum(bounds, frustum, fullyIncluded = false) {
-    return this._collider.frustumCollide(bounds, frustum, fullyIncluded);
   }
   /**
    * Fills `mask` with 1 for every sample whose box is fully outside the
@@ -38034,60 +39009,352 @@ class VirtualBoxStructure {
    * culling pass.
    */
   fillOutsideFrustumMask(bounds, frustum, mask) {
-    this._collider.frustumFillOutsideMask(bounds, frustum, mask);
+    mask.fill(1);
+    const planeCount = this.packPlanes(frustum.planes, bounds);
+    const nodeCount = this._nodeCount;
+    const nodeBoxes = this._nodeBoxes;
+    const nodeData = this._nodeData;
+    const planes = this._planeData;
+    const planeEnd = planeCount * 4;
+    let pos = 0;
+    while (pos < nodeCount) {
+      const off = pos * 6;
+      const minX = nodeBoxes[off];
+      const minY = nodeBoxes[off + 1];
+      const minZ = nodeBoxes[off + 2];
+      const maxX = nodeBoxes[off + 3];
+      const maxY = nodeBoxes[off + 4];
+      const maxZ = nodeBoxes[off + 5];
+      let includes = true;
+      let collides = true;
+      for (let p = 0; p < planeEnd; p += 4) {
+        const nx = planes[p];
+        const ny = planes[p + 1];
+        const nz = planes[p + 2];
+        const c = planes[p + 3];
+        if (includes) {
+          const ix = nx >= 0 ? minX : maxX;
+          const iy = ny >= 0 ? minY : maxY;
+          const iz = nz >= 0 ? minZ : maxZ;
+          if (nx * ix + ny * iy + nz * iz + c < 0) {
+            includes = false;
+          }
+        }
+        const cx = nx >= 0 ? maxX : minX;
+        const cy = ny >= 0 ? maxY : minY;
+        const cz = nz >= 0 ? maxZ : minZ;
+        if (nx * cx + ny * cy + nz * cz + c < 0) {
+          collides = false;
+          break;
+        }
+      }
+      const data = nodeData[pos];
+      if (data >= 0) {
+        if (collides) mask[data] = 0;
+        pos++;
+      } else if (!collides) {
+        pos += -data;
+      } else if (includes) {
+        const end = pos + -data;
+        for (pos++; pos < end; pos++) {
+          const leaf = nodeData[pos];
+          if (leaf >= 0) mask[leaf] = 0;
+        }
+      } else {
+        pos++;
+      }
+    }
   }
   collideRay(bounds, beam) {
-    return this._collider.rayCollide(bounds, beam);
-  }
-  setupLimits() {
-    for (let i = 0; i < VirtualBoxStructure._limitThreshold; i++) {
-      this._data.limits.primary.push(new VirtualBox());
-      this._data.limits.secondary.push(new VirtualBox());
+    const result = [];
+    const nodeCount = this._nodeCount;
+    const nodeBoxes = this._nodeBoxes;
+    const nodeData = this._nodeData;
+    const hasBounds = bounds && bounds.length > 0;
+    const boundPlanesEnd = hasBounds ? this.packPlanes([], bounds) * 4 : 0;
+    const planes = this._planeData;
+    const tempBox = this._tempBox;
+    let pos = 0;
+    while (pos < nodeCount) {
+      const off = pos * 6;
+      tempBox.min.x = nodeBoxes[off];
+      tempBox.min.y = nodeBoxes[off + 1];
+      tempBox.min.z = nodeBoxes[off + 2];
+      tempBox.max.x = nodeBoxes[off + 3];
+      tempBox.max.y = nodeBoxes[off + 4];
+      tempBox.max.z = nodeBoxes[off + 5];
+      const collides = beam.intersectsBox(tempBox);
+      const data = nodeData[pos];
+      if (data >= 0) {
+        if (collides) {
+          let seen = true;
+          if (hasBounds) {
+            for (let p = 0; p < boundPlanesEnd; p += 4) {
+              const nx = planes[p];
+              const ny = planes[p + 1];
+              const nz = planes[p + 2];
+              const cx = nx >= 0 ? tempBox.max.x : tempBox.min.x;
+              const cy = ny >= 0 ? tempBox.max.y : tempBox.min.y;
+              const cz = nz >= 0 ? tempBox.max.z : tempBox.min.z;
+              if (nx * cx + ny * cy + nz * cz + planes[p + 3] < 0) {
+                seen = false;
+                break;
+              }
+            }
+          }
+          if (seen) result.push(data);
+        }
+        pos++;
+      } else if (collides) {
+        pos++;
+      } else {
+        pos += -data;
+      }
     }
+    return result;
   }
-  getPointBuffer() {
-    const count = this._boxes.getCount();
-    const pointBuffer = new Uint32Array(count);
-    for (let i = 0; i < pointBuffer.length; i++) {
-      pointBuffer[i] = i;
+  packPlanes(frustumPlanes, clippingPlanes) {
+    const count = frustumPlanes.length + (clippingPlanes?.length ?? 0);
+    if (this._planeData.length < count * 4) {
+      this._planeData = new Float64Array(count * 4);
     }
-    return pointBuffer;
+    const out = this._planeData;
+    let o = 0;
+    for (let i = 0; i < frustumPlanes.length; i++) {
+      const pl = frustumPlanes[i];
+      out[o++] = pl.normal.x;
+      out[o++] = pl.normal.y;
+      out[o++] = pl.normal.z;
+      out[o++] = pl.constant;
+    }
+    if (clippingPlanes) {
+      for (let i = 0; i < clippingPlanes.length; i++) {
+        const pl = clippingPlanes[i];
+        out[o++] = pl.normal.x;
+        out[o++] = pl.normal.y;
+        out[o++] = pl.normal.z;
+        out[o++] = pl.constant;
+      }
+    }
+    return count;
   }
-  getPointsAmount(pointBuffer) {
-    const result = pointBuffer.length * 2;
-    return result - 1;
+  traversePlanes(planeCount, onLeaf) {
+    const nodeCount = this._nodeCount;
+    const nodeBoxes = this._nodeBoxes;
+    const nodeData = this._nodeData;
+    const planes = this._planeData;
+    const planeEnd = planeCount * 4;
+    let pos = 0;
+    while (pos < nodeCount) {
+      const off = pos * 6;
+      const minX = nodeBoxes[off];
+      const minY = nodeBoxes[off + 1];
+      const minZ = nodeBoxes[off + 2];
+      const maxX = nodeBoxes[off + 3];
+      const maxY = nodeBoxes[off + 4];
+      const maxZ = nodeBoxes[off + 5];
+      let includes = true;
+      let collides = true;
+      for (let p = 0; p < planeEnd; p += 4) {
+        const nx = planes[p];
+        const ny = planes[p + 1];
+        const nz = planes[p + 2];
+        const c = planes[p + 3];
+        if (includes) {
+          const ix = nx >= 0 ? minX : maxX;
+          const iy = ny >= 0 ? minY : maxY;
+          const iz = nz >= 0 ? minZ : maxZ;
+          if (nx * ix + ny * iy + nz * iz + c < 0) {
+            includes = false;
+          }
+        }
+        const cx = nx >= 0 ? maxX : minX;
+        const cy = ny >= 0 ? maxY : minY;
+        const cz = nz >= 0 ? maxZ : minZ;
+        if (nx * cx + ny * cy + nz * cz + c < 0) {
+          collides = false;
+          break;
+        }
+      }
+      const data = nodeData[pos];
+      if (data >= 0) {
+        if (collides) onLeaf(data, includes);
+        pos++;
+      } else if (!collides) {
+        pos += -data;
+      } else if (includes) {
+        const end = pos + -data;
+        for (pos++; pos < end; pos++) {
+          const leaf = nodeData[pos];
+          if (leaf >= 0) onLeaf(leaf, true);
+        }
+      } else {
+        pos++;
+      }
+    }
   }
   initData() {
-    const pointBuffer = this.getPointBuffer();
-    const pointsAmount = this.getPointsAmount(pointBuffer);
-    const size = pointsAmount * VirtualBoxStructure._boxSize;
-    const data = new Float64Array(size);
-    for (let i = 0; i < pointsAmount; i++) {
-      const position = i * VirtualBoxStructure._boxSize;
-      const newPoint = new VirtualSpatialPoint(position, data);
-      this._data.points.push(newPoint);
+    const count = this._boxes.getCount();
+    const pointsAmount = count * 2 - 1;
+    this._nodeCount = pointsAmount;
+    const nodeBoxes = new Float64Array(pointsAmount * 6);
+    const nodeData = new Int32Array(pointsAmount);
+    this._nodeBoxes = nodeBoxes;
+    this._nodeData = nodeData;
+    const sampleBoxes = this._boxes.boxesArray;
+    const pointBuffer = new Uint32Array(count);
+    const centers = new Float64Array(count * 3);
+    for (let i = 0; i < count; i++) {
+      pointBuffer[i] = i;
+      const bOff = i * 6;
+      const cOff = i * 3;
+      centers[cOff] = (sampleBoxes[bOff] + sampleBoxes[bOff + 3]) * 0.5;
+      centers[cOff + 1] = (sampleBoxes[bOff + 1] + sampleBoxes[bOff + 4]) * 0.5;
+      centers[cOff + 2] = (sampleBoxes[bOff + 2] + sampleBoxes[bOff + 5]) * 0.5;
     }
-    this.setupLimits();
-    const root = new VirtualBox();
-    this._maker.make(pointBuffer, root, pointBuffer.length);
-  }
-  getData() {
-    return {
-      points: [],
-      limits: {
-        primary: [],
-        secondary: []
+    const build = (b, a, pos) => {
+      const distance = a - b;
+      if (distance === 1) {
+        const sampleId = pointBuffer[b];
+        const sOff = sampleId * 6;
+        const nOff2 = pos * 6;
+        nodeBoxes[nOff2] = sampleBoxes[sOff];
+        nodeBoxes[nOff2 + 1] = sampleBoxes[sOff + 1];
+        nodeBoxes[nOff2 + 2] = sampleBoxes[sOff + 2];
+        nodeBoxes[nOff2 + 3] = sampleBoxes[sOff + 3];
+        nodeBoxes[nOff2 + 4] = sampleBoxes[sOff + 4];
+        nodeBoxes[nOff2 + 5] = sampleBoxes[sOff + 5];
+        nodeData[pos] = sampleId;
+        return 1;
       }
+      if (distance === 2) {
+        const s1 = pointBuffer[b];
+        const s2 = pointBuffer[b + 1];
+        const s1Off = s1 * 6;
+        const s2Off = s2 * 6;
+        const n1Off = (pos + 1) * 6;
+        const n2Off = (pos + 2) * 6;
+        const nOff2 = pos * 6;
+        const minX1 = sampleBoxes[s1Off];
+        const minY1 = sampleBoxes[s1Off + 1];
+        const minZ1 = sampleBoxes[s1Off + 2];
+        const maxX1 = sampleBoxes[s1Off + 3];
+        const maxY1 = sampleBoxes[s1Off + 4];
+        const maxZ1 = sampleBoxes[s1Off + 5];
+        const minX2 = sampleBoxes[s2Off];
+        const minY2 = sampleBoxes[s2Off + 1];
+        const minZ2 = sampleBoxes[s2Off + 2];
+        const maxX2 = sampleBoxes[s2Off + 3];
+        const maxY2 = sampleBoxes[s2Off + 4];
+        const maxZ2 = sampleBoxes[s2Off + 5];
+        nodeBoxes[n1Off] = minX1;
+        nodeBoxes[n1Off + 1] = minY1;
+        nodeBoxes[n1Off + 2] = minZ1;
+        nodeBoxes[n1Off + 3] = maxX1;
+        nodeBoxes[n1Off + 4] = maxY1;
+        nodeBoxes[n1Off + 5] = maxZ1;
+        nodeData[pos + 1] = s1;
+        nodeBoxes[n2Off] = minX2;
+        nodeBoxes[n2Off + 1] = minY2;
+        nodeBoxes[n2Off + 2] = minZ2;
+        nodeBoxes[n2Off + 3] = maxX2;
+        nodeBoxes[n2Off + 4] = maxY2;
+        nodeBoxes[n2Off + 5] = maxZ2;
+        nodeData[pos + 2] = s2;
+        nodeBoxes[nOff2] = minX1 < minX2 ? minX1 : minX2;
+        nodeBoxes[nOff2 + 1] = minY1 < minY2 ? minY1 : minY2;
+        nodeBoxes[nOff2 + 2] = minZ1 < minZ2 ? minZ1 : minZ2;
+        nodeBoxes[nOff2 + 3] = maxX1 > maxX2 ? maxX1 : maxX2;
+        nodeBoxes[nOff2 + 4] = maxY1 > maxY2 ? maxY1 : maxY2;
+        nodeBoxes[nOff2 + 5] = maxZ1 > maxZ2 ? maxZ1 : maxZ2;
+        nodeData[pos] = -3;
+        return 3;
+      }
+      let sumX = 0;
+      let sumY = 0;
+      let sumZ = 0;
+      for (let i = b; i < a; i++) {
+        const cOff = pointBuffer[i] * 3;
+        sumX += centers[cOff];
+        sumY += centers[cOff + 1];
+        sumZ += centers[cOff + 2];
+      }
+      const invN = 1 / distance;
+      const avgX = sumX * invN;
+      const avgY = sumY * invN;
+      const avgZ = sumZ * invN;
+      let varX = 0;
+      let varY = 0;
+      let varZ = 0;
+      for (let i = b; i < a; i++) {
+        const cOff = pointBuffer[i] * 3;
+        const dx = centers[cOff] - avgX;
+        const dy = centers[cOff + 1] - avgY;
+        const dz = centers[cOff + 2] - avgZ;
+        varX += dx * dx;
+        varY += dy * dy;
+        varZ += dz * dz;
+      }
+      let axis;
+      let threshold;
+      if (varX > varY) {
+        if (varX > varZ) {
+          axis = 0;
+          threshold = avgX;
+        } else {
+          axis = 2;
+          threshold = avgZ;
+        }
+      } else if (varY > varZ) {
+        axis = 1;
+        threshold = avgY;
+      } else {
+        axis = 2;
+        threshold = avgZ;
+      }
+      let frontier = b;
+      for (let i = b; i < a; i++) {
+        const id = pointBuffer[i];
+        if (centers[id * 3 + axis] > threshold) {
+          pointBuffer[i] = pointBuffer[frontier];
+          pointBuffer[frontier] = id;
+          frontier++;
+        }
+      }
+      const factor = distance / 3;
+      if (frontier <= b + factor || frontier >= a - 1 - factor) {
+        frontier = Math.round((b + a) * 0.5);
+      }
+      const leftPos = pos + 1;
+      const size1 = build(b, frontier, leftPos);
+      const rightPos = leftPos + size1;
+      const size2 = build(frontier, a, rightPos);
+      const nOff = pos * 6;
+      const lOff = leftPos * 6;
+      const rOff = rightPos * 6;
+      nodeBoxes[nOff] = nodeBoxes[lOff] < nodeBoxes[rOff] ? nodeBoxes[lOff] : nodeBoxes[rOff];
+      nodeBoxes[nOff + 1] = nodeBoxes[lOff + 1] < nodeBoxes[rOff + 1] ? nodeBoxes[lOff + 1] : nodeBoxes[rOff + 1];
+      nodeBoxes[nOff + 2] = nodeBoxes[lOff + 2] < nodeBoxes[rOff + 2] ? nodeBoxes[lOff + 2] : nodeBoxes[rOff + 2];
+      nodeBoxes[nOff + 3] = nodeBoxes[lOff + 3] > nodeBoxes[rOff + 3] ? nodeBoxes[lOff + 3] : nodeBoxes[rOff + 3];
+      nodeBoxes[nOff + 4] = nodeBoxes[lOff + 4] > nodeBoxes[rOff + 4] ? nodeBoxes[lOff + 4] : nodeBoxes[rOff + 4];
+      nodeBoxes[nOff + 5] = nodeBoxes[lOff + 5] > nodeBoxes[rOff + 5] ? nodeBoxes[lOff + 5] : nodeBoxes[rOff + 5];
+      const totalSize = size1 + size2 + 1;
+      nodeData[pos] = -totalSize;
+      return totalSize;
     };
+    build(0, count, 0);
   }
 }
 class VirtualBoxController {
   lookup = null;
   _boxSize = 6;
-  _pointSize = 3;
   _temp;
   _dimensionsOfSamples;
-  _samples = [];
+  _lodSizesOfSamples;
+  _reprClassesOfSamples;
+  _itemSampleOffsets = new Int32Array(0);
+  _itemSamples = new Int32Array(0);
+  _itemCount = 0;
   _boxes;
   _meshes;
   _box;
@@ -38096,6 +39363,19 @@ class VirtualBoxController {
   }
   set fullBox(box) {
     this._box = box;
+  }
+  /** Flat [minX, minY, minZ, maxX, maxY, maxZ] per sample. */
+  get boxesArray() {
+    return this._boxes;
+  }
+  get dimensionsArray() {
+    return this._dimensionsOfSamples;
+  }
+  get lodSizesArray() {
+    return this._lodSizesOfSamples;
+  }
+  get representationClassesArray() {
+    return this._reprClassesOfSamples;
   }
   constructor(fragments) {
     this._temp = {
@@ -38113,28 +39393,44 @@ class VirtualBoxController {
     this._meshes = meshes;
     const sampleCount = meshes.samplesLength();
     this._dimensionsOfSamples = new Float32Array(sampleCount);
+    this._lodSizesOfSamples = new Float32Array(sampleCount);
+    this._reprClassesOfSamples = new Uint8Array(sampleCount);
     const boxSize = sampleCount * this._boxSize;
     this._boxes = new Float64Array(boxSize);
     this.lookup = this.newLookup();
   }
   sampleOf(id) {
-    return this._samples[id];
+    if (id < 0 || id >= this._itemCount) return void 0;
+    const start = this._itemSampleOffsets[id];
+    const end = this._itemSampleOffsets[id + 1];
+    if (start >= end) return void 0;
+    return this._itemSamples.subarray(start, end);
   }
   get(id) {
-    const minPosition = this.getMinPosition(id);
-    const maxPosition = this.getMaxPosition(id);
-    this._temp.box.min.fromArray(this._boxes, minPosition);
-    this._temp.box.max.fromArray(this._boxes, maxPosition);
-    return this._temp.box;
+    const off = id * 6;
+    const b = this._boxes;
+    const temp5 = this._temp.box;
+    temp5.min.x = b[off];
+    temp5.min.y = b[off + 1];
+    temp5.min.z = b[off + 2];
+    temp5.max.x = b[off + 3];
+    temp5.max.y = b[off + 4];
+    temp5.max.z = b[off + 5];
+    return temp5;
   }
   process(id) {
     this.fetchSampleAndRepresentation(id);
     this.getBox();
     this.addToFullBox();
-    const minPosition = this.getMinPosition(id);
-    const maxPosition = this.getMaxPosition(id);
-    this._temp.box.min.toArray(this._boxes, minPosition);
-    this._temp.box.max.toArray(this._boxes, maxPosition);
+    const off = id * 6;
+    const b = this._boxes;
+    const temp5 = this._temp.box;
+    b[off] = temp5.min.x;
+    b[off + 1] = temp5.min.y;
+    b[off + 2] = temp5.min.z;
+    b[off + 3] = temp5.max.x;
+    b[off + 4] = temp5.max.y;
+    b[off + 5] = temp5.max.z;
   }
   getCount() {
     return this._boxes.length / this._boxSize;
@@ -38147,22 +39443,197 @@ class VirtualBoxController {
     return dimension;
   }
   newLookup() {
-    const sampleCount = this._meshes.samplesLength();
-    const itemsCount = this._meshes.globalTransformsLength();
+    const meshes = this._meshes;
+    const sampleCount = meshes.samplesLength();
+    const itemsCount = meshes.globalTransformsLength();
     if (sampleCount === 0) {
       return null;
     }
+    const boxes = this._boxes;
+    const dimensions = this._dimensionsOfSamples;
+    const lodSizes = this._lodSizesOfSamples;
+    const reprClasses = this._reprClassesOfSamples;
+    const sampleItems = new Int32Array(sampleCount);
+    const itemCounts = new Int32Array(itemsCount);
+    const sample = this._temp.sample;
+    const repr = this._temp.representation;
+    const bbox = new BoundingBox();
+    const transform = new Transform();
+    const posVec = new DoubleVector();
+    const dirVec = new FloatVector();
+    const boxVec = new FloatVector();
+    let fullMinX = Infinity;
+    let fullMinY = Infinity;
+    let fullMinZ = Infinity;
+    let fullMaxX = -Infinity;
+    let fullMaxY = -Infinity;
+    let fullMaxZ = -Infinity;
+    let lastItemId = -1;
+    let g00 = 1, g01 = 0, g02 = 0, g03 = 0;
+    let g10 = 0, g11 = 1, g12 = 0, g13 = 0;
+    let g20 = 0, g21 = 0, g22 = 1, g23 = 0;
+    let lastLocalId = -1;
+    let l00 = 1, l01 = 0, l02 = 0, l03 = 0;
+    let l10 = 0, l11 = 1, l12 = 0, l13 = 0;
+    let l20 = 0, l21 = 0, l22 = 1, l23 = 0;
     for (let i = 0; i < sampleCount; i++) {
-      this.fetchSampleAndRepresentation(i);
-      TransformHelper.getBox(this._temp.representation, this._temp.box);
-      const dimension = this._temp.box.getSize(this._temp.vector);
-      this._dimensionsOfSamples[i] = dimension.length();
-      this.process(i);
+      meshes.samples(i, sample);
+      const itemId = sample.item();
+      const reprId = sample.representation();
+      const localId = sample.localTransform();
+      sampleItems[i] = itemId;
+      if (itemId >= 0 && itemId < itemsCount) {
+        itemCounts[itemId]++;
+      }
+      meshes.representations(reprId, repr);
+      reprClasses[i] = repr.representationClass();
+      repr.bbox(bbox);
+      bbox.min(boxVec);
+      const bMinX = MiscHelper.fixNumber(boxVec.x());
+      const bMinY = MiscHelper.fixNumber(boxVec.y());
+      const bMinZ = MiscHelper.fixNumber(boxVec.z());
+      bbox.max(boxVec);
+      const bMaxX = MiscHelper.fixNumber(boxVec.x());
+      const bMaxY = MiscHelper.fixNumber(boxVec.y());
+      const bMaxZ = MiscHelper.fixNumber(boxVec.z());
+      const dx = bMaxX - bMinX;
+      const dy = bMaxY - bMinY;
+      const dz = bMaxZ - bMinZ;
+      dimensions[i] = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      let sa = dx;
+      let sb = dy;
+      let sc = dz;
+      if (sa > sb) {
+        const t = sa;
+        sa = sb;
+        sb = t;
+      }
+      if (sb > sc) {
+        const t = sb;
+        sb = sc;
+        sc = t;
+      }
+      if (sa > sb) {
+        const t = sa;
+        sa = sb;
+        sb = t;
+      }
+      lodSizes[i] = sb;
+      if (localId !== lastLocalId) {
+        lastLocalId = localId;
+        meshes.localTransforms(localId, transform);
+        transform.position(posVec);
+        l03 = MiscHelper.fixNumber(posVec.x());
+        l13 = MiscHelper.fixNumber(posVec.y());
+        l23 = MiscHelper.fixNumber(posVec.z());
+        transform.xDirection(dirVec);
+        l00 = MiscHelper.fixNumber(dirVec.x());
+        l10 = MiscHelper.fixNumber(dirVec.y());
+        l20 = MiscHelper.fixNumber(dirVec.z());
+        transform.yDirection(dirVec);
+        l01 = MiscHelper.fixNumber(dirVec.x());
+        l11 = MiscHelper.fixNumber(dirVec.y());
+        l21 = MiscHelper.fixNumber(dirVec.z());
+        l02 = l10 * l21 - l20 * l11;
+        l12 = l20 * l01 - l00 * l21;
+        l22 = l00 * l11 - l10 * l01;
+      }
+      if (itemId !== lastItemId) {
+        lastItemId = itemId;
+        meshes.globalTransforms(itemId, transform);
+        transform.position(posVec);
+        g03 = MiscHelper.fixNumber(posVec.x());
+        g13 = MiscHelper.fixNumber(posVec.y());
+        g23 = MiscHelper.fixNumber(posVec.z());
+        transform.xDirection(dirVec);
+        g00 = MiscHelper.fixNumber(dirVec.x());
+        g10 = MiscHelper.fixNumber(dirVec.y());
+        g20 = MiscHelper.fixNumber(dirVec.z());
+        transform.yDirection(dirVec);
+        g01 = MiscHelper.fixNumber(dirVec.x());
+        g11 = MiscHelper.fixNumber(dirVec.y());
+        g21 = MiscHelper.fixNumber(dirVec.z());
+        g02 = g10 * g21 - g20 * g11;
+        g12 = g20 * g01 - g00 * g21;
+        g22 = g00 * g11 - g10 * g01;
+      }
+      const m00 = g00 * l00 + g01 * l10 + g02 * l20;
+      const m01 = g00 * l01 + g01 * l11 + g02 * l21;
+      const m02 = g00 * l02 + g01 * l12 + g02 * l22;
+      const m03 = g00 * l03 + g01 * l13 + g02 * l23 + g03;
+      const m10 = g10 * l00 + g11 * l10 + g12 * l20;
+      const m11 = g10 * l01 + g11 * l11 + g12 * l21;
+      const m12 = g10 * l02 + g11 * l12 + g12 * l22;
+      const m13 = g10 * l03 + g11 * l13 + g12 * l23 + g13;
+      const m20 = g20 * l00 + g21 * l10 + g22 * l20;
+      const m21 = g20 * l01 + g21 * l11 + g22 * l21;
+      const m22 = g20 * l02 + g21 * l12 + g22 * l22;
+      const m23 = g20 * l03 + g21 * l13 + g22 * l23 + g23;
+      let wMinX;
+      let wMinY;
+      let wMinZ;
+      let wMaxX;
+      let wMaxY;
+      let wMaxZ;
+      if (bMinX > bMaxX || bMinY > bMaxY || bMinZ > bMaxZ) {
+        wMinX = Infinity;
+        wMinY = Infinity;
+        wMinZ = Infinity;
+        wMaxX = -Infinity;
+        wMaxY = -Infinity;
+        wMaxZ = -Infinity;
+      } else {
+        const x0a = m00 * bMinX, x0b = m00 * bMaxX;
+        const x1a = m01 * bMinY, x1b = m01 * bMaxY;
+        const x2a = m02 * bMinZ, x2b = m02 * bMaxZ;
+        wMinX = m03 + (x0a < x0b ? x0a : x0b) + (x1a < x1b ? x1a : x1b) + (x2a < x2b ? x2a : x2b);
+        wMaxX = m03 + (x0a > x0b ? x0a : x0b) + (x1a > x1b ? x1a : x1b) + (x2a > x2b ? x2a : x2b);
+        const y0a = m10 * bMinX, y0b = m10 * bMaxX;
+        const y1a = m11 * bMinY, y1b = m11 * bMaxY;
+        const y2a = m12 * bMinZ, y2b = m12 * bMaxZ;
+        wMinY = m13 + (y0a < y0b ? y0a : y0b) + (y1a < y1b ? y1a : y1b) + (y2a < y2b ? y2a : y2b);
+        wMaxY = m13 + (y0a > y0b ? y0a : y0b) + (y1a > y1b ? y1a : y1b) + (y2a > y2b ? y2a : y2b);
+        const z0a = m20 * bMinX, z0b = m20 * bMaxX;
+        const z1a = m21 * bMinY, z1b = m21 * bMaxY;
+        const z2a = m22 * bMinZ, z2b = m22 * bMaxZ;
+        wMinZ = m23 + (z0a < z0b ? z0a : z0b) + (z1a < z1b ? z1a : z1b) + (z2a < z2b ? z2a : z2b);
+        wMaxZ = m23 + (z0a > z0b ? z0a : z0b) + (z1a > z1b ? z1a : z1b) + (z2a > z2b ? z2a : z2b);
+        if (wMinX < fullMinX) fullMinX = wMinX;
+        if (wMinY < fullMinY) fullMinY = wMinY;
+        if (wMinZ < fullMinZ) fullMinZ = wMinZ;
+        if (wMaxX > fullMaxX) fullMaxX = wMaxX;
+        if (wMaxY > fullMaxY) fullMaxY = wMaxY;
+        if (wMaxZ > fullMaxZ) fullMaxZ = wMaxZ;
+      }
+      const off = i * 6;
+      boxes[off] = wMinX;
+      boxes[off + 1] = wMinY;
+      boxes[off + 2] = wMinZ;
+      boxes[off + 3] = wMaxX;
+      boxes[off + 4] = wMaxY;
+      boxes[off + 5] = wMaxZ;
     }
-    this._samples = new Array(itemsCount);
+    this._box.min.set(fullMinX, fullMinY, fullMinZ);
+    this._box.max.set(fullMaxX, fullMaxY, fullMaxZ);
+    this._itemCount = itemsCount;
+    const offsets = new Int32Array(itemsCount + 1);
+    const cursor = new Int32Array(itemsCount);
+    let total = 0;
+    for (let item = 0; item < itemsCount; item++) {
+      offsets[item] = total;
+      cursor[item] = total;
+      total += itemCounts[item];
+    }
+    offsets[itemsCount] = total;
+    const itemSamples = new Int32Array(total);
     for (let i = 0; i < sampleCount; i++) {
-      this.storeBox(i);
+      const itemId = sampleItems[i];
+      if (itemId >= 0 && itemId < itemsCount) {
+        itemSamples[cursor[itemId]++] = i;
+      }
     }
+    this._itemSampleOffsets = offsets;
+    this._itemSamples = itemSamples;
     if (!this.getCount()) {
       throw new Error("Fragments: Malformed boxes!");
     }
@@ -38178,20 +39649,6 @@ class VirtualBoxController {
     const representationId = this._temp.sample.representation();
     this._meshes.representations(representationId, this._temp.representation);
   }
-  getMinPosition(id) {
-    return id * this._boxSize;
-  }
-  storeBox(id) {
-    this.fetchSampleAndRepresentation(id);
-    const sampleId = this._temp.sample.item();
-    if (this._samples[sampleId] === void 0) {
-      this._samples[sampleId] = [];
-    }
-    this._samples[sampleId].push(id);
-  }
-  getMaxPosition(id) {
-    return id * this._boxSize + this._pointSize;
-  }
   addToFullBox() {
     this.fullBox.union(this._temp.box);
   }
@@ -38200,6 +39657,12 @@ class GridsController {
   _fragments;
   constructor(virtualFragmentsModel) {
     this._fragments = virtualFragmentsModel;
+  }
+  hasGrids() {
+    const gridCat = new RegExp(GRID_CATEGORY);
+    const allItemsIds = this._fragments.getItemsOfCategories([gridCat]);
+    const itemsIds = allItemsIds[GRID_CATEGORY];
+    return Boolean(itemsIds && itemsIds.length > 0);
   }
   async getGrids() {
     const allGrids = [];
@@ -39151,6 +40614,12 @@ class VirtualFragmentsModel {
   getGuidsByLocalIds(localIds) {
     return this.properties.getGuidsByLocalIds(localIds);
   }
+  getLocalIdsAndGuids() {
+    return this.properties.getLocalIdsAndGuids();
+  }
+  hasGrids() {
+    return this._grids.hasGrids();
+  }
   /**
    * Returns the user-facing `localId` for each internal `itemId`,
    * preserving order. Used by GPU-readback pickers that recover item
@@ -39619,8 +41088,11 @@ class VirtualFragmentsModel {
     return this.tiles.geometryCacheSize;
   }
   async setGeometryCacheBudget(bytes) {
-    this.tiles.setCacheBudget(bytes);
-    await this.tiles.flushTileRequests();
+    const evicted = this.tiles.setCacheBudget(bytes);
+    if (evicted) {
+      await this.tiles.flushTileRequests();
+    }
+    return evicted;
   }
   setLodMode(lodMode) {
     this.tiles.setLodMode(lodMode);
@@ -39680,6 +41152,58 @@ class VirtualFragmentsModel {
     return new ItemConfigController(itemsCount);
   }
 }
+const CACHE_OPERATION_TIMEOUT_MS = 5e3;
+const DOWNLOAD_PROGRESS_INTERVAL_MS = 150;
+const LOAD_PROGRESS_MIN_INTERVAL_MS = 150;
+function isQuotaExceededError(error2) {
+  return typeof error2 === "object" && error2 !== null && "name" in error2 && error2.name === "QuotaExceededError";
+}
+async function settleCacheOperation(operation, signal) {
+  let stopWaiting = () => {
+  };
+  const interruption = new Promise((_resolve, reject) => {
+    const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+    const deadline = setTimeout(() => {
+      reject(new Error("Model artifact cache operation timed out."));
+    }, CACHE_OPERATION_TIMEOUT_MS);
+    stopWaiting = () => {
+      clearTimeout(deadline);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([operation, interruption]);
+  } finally {
+    stopWaiting();
+  }
+}
+async function cleanupSupersededKeys(cache, cacheKeyUrl, cacheVersionPrefixUrl) {
+  try {
+    const requests = await cache.keys();
+    await Promise.all(
+      requests.filter(
+        (req) => req.url !== cacheKeyUrl && req.url.startsWith(cacheVersionPrefixUrl)
+      ).map((req) => cache.delete(req).catch(() => void 0))
+    );
+  } catch {
+  }
+}
+async function evictCacheEntries(cache, cacheKeyUrl, cacheVersionPrefixUrl) {
+  try {
+    const requests = (await cache.keys()).filter(
+      (req) => req.url !== cacheKeyUrl
+    );
+    const superseded = cacheVersionPrefixUrl ? requests.filter((req) => req.url.startsWith(cacheVersionPrefixUrl)) : [];
+    const others = cacheVersionPrefixUrl ? requests.filter((req) => !req.url.startsWith(cacheVersionPrefixUrl)) : requests;
+    const candidates = [...superseded, ...others.slice(0, 4)];
+    for (const req of candidates) {
+      await cache.delete(req).catch(() => void 0);
+    }
+  } catch {
+  }
+}
 class ThreadModelCreator extends ThreadController {
   getId() {
     return MultiThreadingRequestClass.CREATE_MODEL;
@@ -39692,36 +41216,426 @@ class ThreadModelCreator extends ThreadController {
         throw new LoadAbortedError(modelId);
       }
     };
+    const abortController = input.source ? new AbortController() : void 0;
+    if (abortController && this.thread.abortControllers) {
+      this.thread.abortControllers.set(modelId, abortController);
+    }
     this.thread.loading.add(modelId);
     try {
-      this.inflate(input);
-      notify("decompressing", 1);
       throwIfAborted();
-      this.thread.controllerManager.updater.setUpdateDelay(
-        input.config?.multithreading?.threadUpdaterDelay
-      );
-      const model = await this.createModel(input, notify, throwIfAborted);
+      let model;
+      if (input.source) {
+        model = await this.loadFromRemoteSource(
+          input,
+          input.source,
+          notify,
+          throwIfAborted,
+          abortController.signal
+        );
+      } else {
+        await this.inflate(input);
+        notify("decompressing", 1);
+        throwIfAborted();
+        this.thread.controllerManager.updater.setUpdateDelay(
+          input.config?.multithreading?.threadUpdaterDelay
+        );
+        model = await this.createModel(input, notify, throwIfAborted);
+      }
       this.finalize(input, model);
       notify("done", 1);
     } catch (e) {
-      const partial = this.thread.list.get(modelId);
-      if (partial) {
-        try {
-          partial.dispose();
-        } catch {
-        }
-        this.thread.list.delete(modelId);
+      this.disposePartial(modelId);
+      if (this.thread.aborting.has(modelId) || abortController?.signal.aborted) {
+        throw new LoadAbortedError(modelId);
       }
       throw e;
     } finally {
+      this.thread.abortControllers?.delete(modelId);
       this.thread.aborting.delete(modelId);
       this.thread.loading.delete(modelId);
+    }
+  }
+  disposePartial(modelId) {
+    const partial = this.thread.list.get(modelId);
+    if (partial) {
+      try {
+        partial.dispose();
+      } catch {
+      }
+      this.thread.list.delete(modelId);
     }
   }
   finalize(input, model) {
     input.boundingBox = model.getFullBBox();
     input.itemLocalIds = model.getItemLocalIds();
     input.modelData = void 0;
+    input.source = void 0;
+  }
+  async loadFromRemoteSource(input, source, notify, throwIfAborted, signal) {
+    const cacheMode = source.cacheMode ?? "default";
+    const canUseCache = cacheMode !== "bypass" && Boolean(source.cacheName && source.cacheKeyUrl) && typeof caches !== "undefined";
+    let openedCache = null;
+    if (canUseCache) {
+      try {
+        openedCache = await settleCacheOperation(
+          caches.open(source.cacheName),
+          signal
+        );
+      } catch {
+        throwIfAborted();
+        openedCache = null;
+      }
+    }
+    if (openedCache && source.cacheKeyUrl) {
+      let cachedResponse;
+      try {
+        cachedResponse = await settleCacheOperation(
+          openedCache.match(source.cacheKeyUrl),
+          signal
+        );
+      } catch {
+        throwIfAborted();
+        cachedResponse = void 0;
+      }
+      if (cachedResponse) {
+        try {
+          input.modelData = await this.decodeResponse(cachedResponse, {
+            raw: input.raw,
+            expectedByteLength: source.expectedByteLength,
+            notify,
+            throwIfAborted,
+            signal,
+            emitDownloadProgress: false
+          });
+          notify("downloading", 1);
+          notify("decompressing", 1);
+          throwIfAborted();
+          this.thread.controllerManager.updater.setUpdateDelay(
+            input.config?.multithreading?.threadUpdaterDelay
+          );
+          const model2 = await this.createModel(input, notify, throwIfAborted);
+          input.cacheStatus = "cache";
+          return model2;
+        } catch (error2) {
+          this.disposePartial(input.modelId);
+          if (error2 instanceof LoadAbortedError || this.thread.aborting.has(input.modelId) || signal.aborted) {
+            throw new LoadAbortedError(input.modelId);
+          }
+          await openedCache.delete(source.cacheKeyUrl).catch(() => void 0);
+          input.modelData = void 0;
+        }
+      }
+    }
+    throwIfAborted();
+    const fetchInit = { signal };
+    if (source.credentials !== void 0) {
+      fetchInit.credentials = source.credentials;
+    }
+    const response = await fetch(source.url, fetchInit);
+    throwIfAborted();
+    if (!response.ok) {
+      throw new Error(
+        `Unable to download Fragments artifact: ${response.status} ${response.statusText}.`
+      );
+    }
+    const cacheSink = openedCache && source.cacheKeyUrl && cacheMode === "default" ? {
+      cache: openedCache,
+      cacheKeyUrl: source.cacheKeyUrl,
+      cacheVersionPrefixUrl: source.cacheVersionPrefixUrl
+    } : void 0;
+    input.modelData = await this.decodeResponse(response, {
+      raw: input.raw,
+      expectedByteLength: source.expectedByteLength,
+      notify,
+      throwIfAborted,
+      signal,
+      emitDownloadProgress: true,
+      cacheSink
+    });
+    notify("downloading", 1);
+    notify("decompressing", 1);
+    throwIfAborted();
+    this.thread.controllerManager.updater.setUpdateDelay(
+      input.config?.multithreading?.threadUpdaterDelay
+    );
+    const model = await this.createModel(input, notify, throwIfAborted);
+    input.cacheStatus = "network";
+    return model;
+  }
+  async decodeResponse(response, options) {
+    const {
+      raw,
+      expectedByteLength,
+      notify,
+      throwIfAborted,
+      emitDownloadProgress,
+      cacheSink
+    } = options;
+    if (!response.body) {
+      const buffer = await response.arrayBuffer();
+      throwIfAborted();
+      if (expectedByteLength !== void 0 && buffer.byteLength !== expectedByteLength) {
+        throw new Error(
+          `Downloaded Fragments artifact size mismatch: expected ${expectedByteLength} bytes, received ${buffer.byteLength}.`
+        );
+      }
+      if (emitDownloadProgress) notify("downloading", 1);
+      if (cacheSink) {
+        const copy = buffer.slice(0);
+        void this.persistBufferToCache(cacheSink, copy);
+      }
+      const bytes = new Uint8Array(buffer);
+      const isRaw2 = raw ?? isRawBuffer(bytes);
+      return isRaw2 ? bytes : this.inflateBytes(bytes);
+    }
+    const reader = response.body.getReader();
+    const initialChunks = [];
+    let initialBytes = 0;
+    let loaded = 0;
+    let lastProgressAt = 0;
+    const reportProgress = () => {
+      if (!emitDownloadProgress || expectedByteLength === void 0 || expectedByteLength <= 0) {
+        return;
+      }
+      const now = performance.now();
+      if (now - lastProgressAt >= DOWNLOAD_PROGRESS_INTERVAL_MS) {
+        lastProgressAt = now;
+        notify("downloading", Math.min(1, loaded / expectedByteLength));
+      }
+    };
+    const assertWithinLimit = (chunkBytes) => {
+      if (expectedByteLength !== void 0 && loaded + chunkBytes > expectedByteLength) {
+        throw new Error(
+          `Downloaded Fragments artifact exceeds its immutable size: expected ${expectedByteLength} bytes.`
+        );
+      }
+    };
+    let streamDone = false;
+    try {
+      while (initialBytes < 2) {
+        const next = await reader.read();
+        throwIfAborted();
+        if (next.done) {
+          streamDone = true;
+          break;
+        }
+        const chunk = next.value;
+        if (!chunk || chunk.byteLength === 0) continue;
+        assertWithinLimit(chunk.byteLength);
+        initialChunks.push(chunk);
+        initialBytes += chunk.byteLength;
+        loaded += chunk.byteLength;
+        reportProgress();
+      }
+    } catch (error2) {
+      await reader.cancel().catch(() => void 0);
+      reader.releaseLock();
+      throw error2;
+    }
+    let isRaw;
+    if (raw !== void 0) {
+      isRaw = raw;
+    } else if (initialBytes < 2) {
+      isRaw = true;
+    } else if (initialChunks[0].byteLength >= 2) {
+      isRaw = isRawBuffer(initialChunks[0]);
+    } else {
+      const header = new Uint8Array(2);
+      header[0] = initialChunks[0][0];
+      header[1] = initialChunks[1][0];
+      isRaw = isRawBuffer(header);
+    }
+    let cacheWriter = null;
+    let cacheFailed = false;
+    if (cacheSink && typeof TransformStream !== "undefined") {
+      const cacheStream = new TransformStream();
+      cacheWriter = cacheStream.writable.getWriter();
+      void cacheSink.cache.put(
+        cacheSink.cacheKeyUrl,
+        new Response(cacheStream.readable, {
+          headers: { "Content-Type": "application/octet-stream" }
+        })
+      ).then(() => {
+        if (cacheSink.cacheVersionPrefixUrl) {
+          return cleanupSupersededKeys(
+            cacheSink.cache,
+            cacheSink.cacheKeyUrl,
+            cacheSink.cacheVersionPrefixUrl
+          );
+        }
+        return void 0;
+      }).catch((err2) => {
+        cacheFailed = true;
+        if (isQuotaExceededError(err2)) {
+          void evictCacheEntries(
+            cacheSink.cache,
+            cacheSink.cacheKeyUrl,
+            cacheSink.cacheVersionPrefixUrl
+          );
+        }
+      });
+    }
+    const writeCacheChunk = async (chunk) => {
+      if (!cacheWriter || cacheFailed) return;
+      try {
+        const writePromise = cacheWriter.write(chunk);
+        if (cacheWriter.desiredSize !== null && cacheWriter.desiredSize <= 0) {
+          await writePromise;
+        } else {
+          writePromise.catch(() => {
+            cacheFailed = true;
+          });
+        }
+      } catch {
+        cacheFailed = true;
+      }
+    };
+    const canStreamDecompress = !isRaw && typeof DecompressionStream !== "undefined" && typeof Response !== "undefined";
+    if (canStreamDecompress) {
+      const ds = new DecompressionStream("deflate");
+      const dsWriter = ds.writable.getWriter();
+      let inflateError = null;
+      const inflatedPromise = new Response(ds.readable).arrayBuffer().catch((err2) => {
+        inflateError = err2;
+        return null;
+      });
+      try {
+        for (const chunk of initialChunks) {
+          await dsWriter.write(chunk);
+          await writeCacheChunk(chunk);
+        }
+        while (!streamDone) {
+          const next = await reader.read();
+          throwIfAborted();
+          if (next.done) break;
+          const chunk = next.value;
+          if (!chunk || chunk.byteLength === 0) continue;
+          assertWithinLimit(chunk.byteLength);
+          loaded += chunk.byteLength;
+          reportProgress();
+          await dsWriter.write(chunk);
+          await writeCacheChunk(chunk);
+        }
+        if (expectedByteLength !== void 0 && loaded !== expectedByteLength) {
+          throw new Error(
+            `Downloaded Fragments artifact size mismatch: expected ${expectedByteLength} bytes, received ${loaded}.`
+          );
+        }
+        await dsWriter.close();
+        if (cacheWriter && !cacheFailed) {
+          void cacheWriter.close().catch(() => void 0);
+        }
+        const rawBuffer = await inflatedPromise;
+        if (inflateError !== null || !rawBuffer) {
+          throw inflateError ?? new Error("Fragments: failed to decompress remote model stream.");
+        }
+        return new Uint8Array(rawBuffer);
+      } catch (error2) {
+        await reader.cancel().catch(() => void 0);
+        await dsWriter.abort(error2).catch(() => void 0);
+        if (cacheWriter && !cacheFailed) {
+          void cacheWriter.abort(error2).catch(() => void 0);
+        }
+        await inflatedPromise;
+        throw error2;
+      } finally {
+        reader.releaseLock();
+      }
+    }
+    try {
+      let assembled;
+      if (expectedByteLength !== void 0) {
+        assembled = new Uint8Array(expectedByteLength);
+        let offset = 0;
+        for (const chunk of initialChunks) {
+          assembled.set(chunk, offset);
+          offset += chunk.byteLength;
+          await writeCacheChunk(chunk);
+        }
+        while (!streamDone) {
+          const next = await reader.read();
+          throwIfAborted();
+          if (next.done) break;
+          const chunk = next.value;
+          if (!chunk || chunk.byteLength === 0) continue;
+          assertWithinLimit(chunk.byteLength);
+          assembled.set(chunk, offset);
+          offset += chunk.byteLength;
+          loaded += chunk.byteLength;
+          reportProgress();
+          await writeCacheChunk(chunk);
+        }
+        if (loaded !== expectedByteLength) {
+          throw new Error(
+            `Downloaded Fragments artifact size mismatch: expected ${expectedByteLength} bytes, received ${loaded}.`
+          );
+        }
+      } else {
+        const chunks = [...initialChunks];
+        for (const chunk of initialChunks) {
+          await writeCacheChunk(chunk);
+        }
+        while (!streamDone) {
+          const next = await reader.read();
+          throwIfAborted();
+          if (next.done) break;
+          const chunk = next.value;
+          if (!chunk || chunk.byteLength === 0) continue;
+          chunks.push(chunk);
+          loaded += chunk.byteLength;
+          reportProgress();
+          await writeCacheChunk(chunk);
+        }
+        assembled = new Uint8Array(loaded);
+        let offset = 0;
+        for (const chunk of chunks) {
+          assembled.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+      }
+      if (cacheWriter && !cacheFailed) {
+        void cacheWriter.close().catch(() => void 0);
+      }
+      return isRaw ? assembled : pako.inflate(assembled);
+    } catch (error2) {
+      await reader.cancel().catch(() => void 0);
+      if (cacheWriter && !cacheFailed) {
+        void cacheWriter.abort(error2).catch(() => void 0);
+      }
+      throw error2;
+    } finally {
+      reader.releaseLock();
+    }
+  }
+  async persistBufferToCache(cacheSink, bytes) {
+    const put = () => cacheSink.cache.put(
+      cacheSink.cacheKeyUrl,
+      new Response(bytes, {
+        headers: { "Content-Type": "application/octet-stream" }
+      })
+    );
+    try {
+      await put();
+    } catch (err2) {
+      if (!isQuotaExceededError(err2)) return;
+      await evictCacheEntries(
+        cacheSink.cache,
+        cacheSink.cacheKeyUrl,
+        cacheSink.cacheVersionPrefixUrl
+      );
+      try {
+        await put();
+      } catch {
+        return;
+      }
+    }
+    if (cacheSink.cacheVersionPrefixUrl) {
+      await cleanupSupersededKeys(
+        cacheSink.cache,
+        cacheSink.cacheKeyUrl,
+        cacheSink.cacheVersionPrefixUrl
+      );
+    }
   }
   async createModel(input, notify, throwIfAborted) {
     const { modelId, modelData, config } = input;
@@ -39741,14 +41655,40 @@ class ThreadModelCreator extends ThreadController {
     }, throwIfAborted);
     return model;
   }
-  inflate(input) {
+  async inflateBytes(bytes) {
+    if (bytes.byteLength >= 262144 && typeof DecompressionStream !== "undefined" && typeof Response !== "undefined") {
+      try {
+        const ds = new DecompressionStream("deflate");
+        const writer = ds.writable.getWriter();
+        const writeDone = writer.write(bytes).then(() => writer.close()).catch(() => void 0);
+        const buffer = await new Response(ds.readable).arrayBuffer();
+        await writeDone;
+        return new Uint8Array(buffer);
+      } catch {
+      }
+    }
+    return pako.inflate(bytes);
+  }
+  async inflate(input) {
     if (!input.raw) {
-      input.modelData = pako.inflate(input.modelData);
+      const data = input.modelData;
+      const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+      input.modelData = await this.inflateBytes(bytes);
     }
   }
   createProgressNotifier(modelId) {
     const { connection } = this.thread;
+    let lastStage = "";
+    let lastSentAt = -Infinity;
     return (stage, progress) => {
+      const now = performance.now();
+      const stageChanged = stage !== lastStage;
+      const isTerminal = progress >= 1 || stage === "done";
+      if (!stageChanged && !isTerminal && now - lastSentAt < LOAD_PROGRESS_MIN_INTERVAL_MS) {
+        return;
+      }
+      lastStage = stage;
+      lastSentAt = now;
       connection.fetch({
         class: MultiThreadingRequestClass.LOAD_PROGRESS,
         modelId,
@@ -39833,6 +41773,7 @@ class ThreadModelAborter extends ThreadController {
     const { modelId } = input;
     if (!this.thread.loading.has(modelId)) return;
     this.thread.aborting.add(modelId);
+    this.thread.abortControllers?.get(modelId)?.abort();
   }
 }
 class ThreadViewRefresher extends ThreadController {
@@ -39850,6 +41791,7 @@ class ThreadViewRefresher extends ThreadController {
         clippingPlanes: MultithreadingHelper.planeSet(view.clippingPlanes),
         modelPlacement: MultithreadingHelper.transform(view.modelPlacement)
       });
+      this.thread.controllerManager?.updater?.wake();
     }
   }
 }
@@ -39858,12 +41800,111 @@ class ThreadBoxFetcher extends ThreadController {
     return MultiThreadingRequestClass.FETCH_BOXES;
   }
   async execute(input) {
+    if (input.flat) {
+      this.getFlatBoxes(input);
+      return;
+    }
     input.boxes = [];
     if (input.localIds) {
       this.getBoxesFromLocalIds(input);
       return;
     }
     this.getAllBoxes(input);
+  }
+  getFlatBoxes(input) {
+    const model = this.thread.getModel(input.modelId);
+    const boxes = model.boxes.boxesArray;
+    const omitEmpty = input.omitEmpty !== false;
+    const localIds = input.flatLocalIds;
+    if (localIds) {
+      const len = localIds.length;
+      const out2 = new Float64Array(len * 6);
+      let count2 = 0;
+      for (let i = 0; i < len; i++) {
+        const itemIds = model.properties.getGeometryIdsForLocalId(localIds[i]);
+        let minX = Infinity;
+        let minY = Infinity;
+        let minZ = Infinity;
+        let maxX = -Infinity;
+        let maxY = -Infinity;
+        let maxZ = -Infinity;
+        if (itemIds) {
+          for (let j = 0; j < itemIds.length; j++) {
+            const sampleIds = model.boxes.sampleOf(itemIds[j]);
+            if (!sampleIds) continue;
+            for (let k = 0; k < sampleIds.length; k++) {
+              const off = sampleIds[k] * 6;
+              const x0 = boxes[off];
+              const y0 = boxes[off + 1];
+              const z0 = boxes[off + 2];
+              const x1 = boxes[off + 3];
+              const y1 = boxes[off + 4];
+              const z1 = boxes[off + 5];
+              if (x0 < minX) minX = x0;
+              if (y0 < minY) minY = y0;
+              if (z0 < minZ) minZ = z0;
+              if (x1 > maxX) maxX = x1;
+              if (y1 > maxY) maxY = y1;
+              if (z1 > maxZ) maxZ = z1;
+            }
+          }
+        }
+        const empty = minX > maxX || minY > maxY || minZ > maxZ;
+        if (omitEmpty && empty) continue;
+        const dst = count2 * 6;
+        out2[dst] = minX;
+        out2[dst + 1] = minY;
+        out2[dst + 2] = minZ;
+        out2[dst + 3] = maxX;
+        out2[dst + 4] = maxY;
+        out2[dst + 5] = maxZ;
+        count2++;
+      }
+      input.flatBoxes = count2 === len ? out2 : out2.slice(0, count2 * 6);
+      input.flatLocalIds = void 0;
+      return;
+    }
+    const size = model.getGeometriesLength();
+    const out = new Float64Array(size * 6);
+    let count = 0;
+    for (let itemId = 0; itemId < size; itemId++) {
+      const sampleIds = model.boxes.sampleOf(itemId);
+      let minX = Infinity;
+      let minY = Infinity;
+      let minZ = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      let maxZ = -Infinity;
+      if (sampleIds) {
+        for (let k = 0; k < sampleIds.length; k++) {
+          const off = sampleIds[k] * 6;
+          const x0 = boxes[off];
+          const y0 = boxes[off + 1];
+          const z0 = boxes[off + 2];
+          const x1 = boxes[off + 3];
+          const y1 = boxes[off + 4];
+          const z1 = boxes[off + 5];
+          if (x0 < minX) minX = x0;
+          if (y0 < minY) minY = y0;
+          if (z0 < minZ) minZ = z0;
+          if (x1 > maxX) maxX = x1;
+          if (y1 > maxY) maxY = y1;
+          if (z1 > maxZ) maxZ = z1;
+        }
+      }
+      const empty = minX > maxX || minY > maxY || minZ > maxZ;
+      if (omitEmpty && empty) continue;
+      const dst = count * 6;
+      out[dst] = minX;
+      out[dst + 1] = minY;
+      out[dst + 2] = minZ;
+      out[dst + 3] = maxX;
+      out[dst + 4] = maxY;
+      out[dst + 5] = maxZ;
+      count++;
+    }
+    input.flatBoxes = count === size ? out : out.slice(0, count * 6);
+    input.flatLocalIds = void 0;
   }
   getBoxesFromLocalIds(input) {
     const model = this.thread.getModel(input.modelId);
@@ -39907,6 +41948,7 @@ class ThreadUpdater {
   _updateThreshold = 16;
   _updateDelay = 128;
   _running = false;
+  _isIdleWait = false;
   _timeout = null;
   constructor(thread2) {
     this._thread = thread2;
@@ -39924,10 +41966,22 @@ class ThreadUpdater {
   // Stops the loop and clears any pending timer. Safe to call repeatedly.
   stop() {
     this._running = false;
+    this._isIdleWait = false;
     if (this._timeout !== null) {
       clearTimeout(this._timeout);
       this._timeout = null;
     }
+  }
+  /**
+   * Immediately wakes the loop if it is currently sleeping on its idle delay,
+   * so incoming view updates start streaming without waiting up to _updateDelay.
+   */
+  wake() {
+    if (!this._running || !this._isIdleWait || this._timeout === null) return;
+    clearTimeout(this._timeout);
+    this._timeout = null;
+    this._isIdleWait = false;
+    this.schedule(0);
   }
   setUpdateDelay(delay) {
     if (typeof delay !== "number" || !Number.isFinite(delay) || delay < 0) {
@@ -39936,10 +41990,12 @@ class ThreadUpdater {
     this._updateDelay = delay;
   }
   schedule(delay) {
+    this._isIdleWait = delay > 0;
     this._timeout = setTimeout(this._tick, delay);
   }
   _tick = () => {
     this._timeout = null;
+    this._isIdleWait = false;
     if (!this._running) return;
     if (this._thread.list.size === 0) {
       this._running = false;
@@ -40013,6 +42069,8 @@ class FragmentsThread {
   loading = /* @__PURE__ */ new Set();
   /** Set of model IDs whose in-flight load should abort at the next yield. */
   aborting = /* @__PURE__ */ new Set();
+  /** Active AbortControllers for in-flight remote model fetches, keyed by modelId. */
+  abortControllers = /* @__PURE__ */ new Map();
   // It registers all actions from multithreadingRequestClass
   controllerManager = new ThreadControllerManager(this);
   _connection;

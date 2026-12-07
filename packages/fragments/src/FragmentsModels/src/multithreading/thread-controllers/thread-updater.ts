@@ -5,6 +5,7 @@ export class ThreadUpdater {
   private readonly _updateThreshold = 16;
   private _updateDelay = 128;
   private _running = false;
+  private _isIdleWait = false;
   private _timeout: ReturnType<typeof setTimeout> | null = null;
 
   constructor(thread: FragmentsThread) {
@@ -25,10 +26,23 @@ export class ThreadUpdater {
   // Stops the loop and clears any pending timer. Safe to call repeatedly.
   stop() {
     this._running = false;
+    this._isIdleWait = false;
     if (this._timeout !== null) {
       clearTimeout(this._timeout);
       this._timeout = null;
     }
+  }
+
+  /**
+   * Immediately wakes the loop if it is currently sleeping on its idle delay,
+   * so incoming view updates start streaming without waiting up to _updateDelay.
+   */
+  wake() {
+    if (!this._running || !this._isIdleWait || this._timeout === null) return;
+    clearTimeout(this._timeout);
+    this._timeout = null;
+    this._isIdleWait = false;
+    this.schedule(0);
   }
 
   setUpdateDelay(delay?: number) {
@@ -39,11 +53,13 @@ export class ThreadUpdater {
   }
 
   private schedule(delay: number) {
+    this._isIdleWait = delay > 0;
     this._timeout = setTimeout(this._tick, delay);
   }
 
   private _tick = () => {
     this._timeout = null;
+    this._isIdleWait = false;
     if (!this._running) return;
     // With no models there is nothing to drive, so stop instead of rescheduling
     // forever. start() brings the loop back when the next model is registered.

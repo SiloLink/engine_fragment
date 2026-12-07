@@ -9,6 +9,8 @@ export class FragmentsThread {
   readonly loading = new Set<string>();
   /** Set of model IDs whose in-flight load should abort at the next yield. */
   readonly aborting = new Set<string>();
+  /** Active AbortControllers for in-flight remote model fetches, keyed by modelId. */
+  readonly abortControllers = new Map<string, AbortController>();
 
   // It registers all actions from multithreadingRequestClass
   readonly controllerManager = new ThreadControllerManager(this);

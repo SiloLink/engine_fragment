@@ -1,5 +1,9 @@
 import * as THREE from "three";
-import { MultiThreadingRequestClass, VirtualModelConfig } from "./model-types";
+import {
+  MultiThreadingRequestClass,
+  RemoteFragmentSource,
+  VirtualModelConfig,
+} from "./model-types";
 import { FragmentsModel } from "./fragments-model";
 
 export class SetupManager {
@@ -13,6 +17,27 @@ export class SetupManager {
     const message = this.getCreateModelMessage(model, modelData, raw, config);
     const data = this.formatModelData(modelData);
     const result = await model.threads.fetch(message, data);
+    // SetupManager is the sole initializer for the model's private identity map.
+    // @ts-expect-error Intentionally calling a private lifecycle hook.
+    model._setItemLocalIds(result.itemLocalIds);
+    this.updateBox(bbox, result);
+  }
+
+  async setupFromUrl(
+    model: FragmentsModel,
+    bbox: THREE.Box3,
+    source: RemoteFragmentSource,
+    raw?: boolean,
+    config?: VirtualModelConfig,
+  ) {
+    const message = {
+      class: MultiThreadingRequestClass.CREATE_MODEL,
+      modelId: model.modelId,
+      source,
+      raw,
+      config,
+    } as any;
+    const result = await model.threads.fetch(message);
     // SetupManager is the sole initializer for the model's private identity map.
     // @ts-expect-error Intentionally calling a private lifecycle hook.
     model._setItemLocalIds(result.itemLocalIds);

@@ -23,17 +23,14 @@ export class VirtualPropertiesController {
   private readonly _model: Model;
   private readonly _boxes: VirtualBoxController;
   private readonly _localIdsToGeometryIds = new Map<number, number[]>();
+  private _geometryIdsIndexed = false;
 
   private _guidToLocalIdMap = new Map<string, number>();
-  private _items = new Map<
-    number,
-    {
-      category: string | null;
-      guid: string | null;
-      geometryIds: number[] | null;
-      attrs: any;
-    }
-  >();
+  private _localIdToGuidMap = new Map<number, string>();
+  private _guidsIndexed = false;
+
+  private _categoryByLocalId = new Map<number, string | null>();
+  private _categoriesIndexed = false;
 
   private _itemDataCache: Map<Identifier, ItemData> = new Map();
   private _itemDataConfig: ItemsDataConfig = {
@@ -53,57 +50,83 @@ export class VirtualPropertiesController {
     this._virtualModel = virtualModel;
     this._model = virtualModel.data;
     this._boxes = boxes;
-    this.preindexGeometryIds();
     if (config && config.extraRelations) {
       for (const extra of config.extraRelations) {
         const { category, relation, inverseName } = extra;
         this.addInverseRelation(category, relation, inverseName);
       }
     }
+  }
 
+  private ensureGeometryIdsIndexed() {
+    if (this._geometryIdsIndexed) return;
+    this._geometryIdsIndexed = true;
+    const geometries = this._model.meshes();
+    if (!geometries) return;
+    const meshesItems = geometries.meshesItemsArray();
     const localIds = this._model.localIdsArray();
-    if (localIds) {
-      for (let i = 0; i < this._model.localIdsLength(); i++) {
-        const category = this._model.categories(i);
-        // const attrs: any = {};
-        // const bufferAttributes = this._model.attributes(i);
-        // if (bufferAttributes) {
-        //   for (let j = 0; j < bufferAttributes.dataLength(); j++) {
-        //     const data = bufferAttributes.data(j);
-        //     const [name, value, type] = JSON.parse(data);
-        //     attrs[name] = { value, type };
-        //   }
-        // }
-        const localId = localIds[i];
-        let itemInfo = this._items.get(localId);
-        if (!itemInfo) {
-          itemInfo = {
-            category: null,
-            guid: null,
-            geometryIds: null,
-            attrs: null,
-          };
-          this._items.set(localId, itemInfo);
+    if (meshesItems && localIds) {
+      const map = this._localIdsToGeometryIds;
+      for (let i = 0; i < meshesItems.length; i++) {
+        const localIdIndex = meshesItems[i];
+        if (localIdIndex >= localIds.length) continue;
+        const localId = localIds[localIdIndex];
+        let list = map.get(localId);
+        if (!list) {
+          list = [];
+          map.set(localId, list);
         }
-        itemInfo.category = category;
-        // itemInfo.attrs = attrs;
+        list.push(i);
       }
-      for (let i = 0; i < this._model.guidsItemsLength(); i++) {
+      return;
+    }
+    const length = geometries.meshesItemsLength();
+    for (let i = 0; i < length; i++) {
+      const localIdIndex = geometries.meshesItems(i)!;
+      const localId = this._model.localIds(localIdIndex);
+      if (localId === null) continue;
+      let list = this._localIdsToGeometryIds.get(localId);
+      if (!list) {
+        list = [];
+        this._localIdsToGeometryIds.set(localId, list);
+      }
+      list.push(i);
+    }
+  }
+
+  private ensureCategoriesIndexed() {
+    if (this._categoriesIndexed) return;
+    this._categoriesIndexed = true;
+    const localIds = this._model.localIdsArray();
+    if (!localIds) return;
+    const map = this._categoryByLocalId;
+    const count = localIds.length;
+    for (let i = 0; i < count; i++) {
+      map.set(localIds[i], this._model.categories(i));
+    }
+  }
+
+  private ensureGuidsIndexed() {
+    if (this._guidsIndexed) return;
+    this._guidsIndexed = true;
+    const guidsItems = this._model.guidsItemsArray();
+    const count = this._model.guidsItemsLength();
+    const guidToLocal = this._guidToLocalIdMap;
+    const localToGuid = this._localIdToGuidMap;
+    if (guidsItems) {
+      for (let i = 0; i < count; i++) {
+        const localId = guidsItems[i];
+        const guid = this._model.guids(i);
+        guidToLocal.set(guid, localId);
+        localToGuid.set(localId, guid);
+      }
+    } else {
+      for (let i = 0; i < count; i++) {
         const localId = this._model.guidsItems(i);
         if (localId === null) continue;
         const guid = this._model.guids(i);
-        this._guidToLocalIdMap.set(guid, localId);
-        let itemInfo = this._items.get(localId);
-        if (!itemInfo) {
-          itemInfo = {
-            category: null,
-            guid: null,
-            geometryIds: null,
-            attrs: null,
-          };
-          this._items.set(localId, itemInfo);
-        }
-        itemInfo.guid = guid;
+        guidToLocal.set(guid, localId);
+        localToGuid.set(localId, guid);
       }
     }
   }
@@ -206,6 +229,11 @@ export class VirtualPropertiesController {
     return metadata.crs as CRSData;
   }
 
+  getGeometryIdsForLocalId(localId: number): number[] | undefined {
+    this.ensureGeometryIdsIndexed();
+    return this._localIdsToGeometryIds.get(localId);
+  }
+
   getItemIdsFromLocalIds(localIds?: Iterable<number>): number[] {
     if (!localIds) {
       // "Every itemId" is every index into meshes_items, not its contents.
@@ -221,12 +249,13 @@ export class VirtualPropertiesController {
       for (let itemId = 0; itemId < count; itemId++) all[itemId] = itemId;
       return all;
     }
+    this.ensureGeometryIdsIndexed();
     const itemIds: number[] = [];
     for (const localId of localIds) {
       const found = this._localIdsToGeometryIds.get(localId);
       if (!found) continue;
-      for (const itemId of found) {
-        itemIds.push(itemId);
+      for (let i = 0; i < found.length; i++) {
+        itemIds.push(found[i]);
       }
     }
     return itemIds;
@@ -259,15 +288,35 @@ export class VirtualPropertiesController {
   }
 
   getBox(items: number[], result: THREE.Box3) {
-    for (const itemId of items) {
-      const currentBoxesIds = this._boxes.sampleOf(itemId);
+    const boxes = this._boxes.boxesArray;
+    let minX = result.min.x;
+    let minY = result.min.y;
+    let minZ = result.min.z;
+    let maxX = result.max.x;
+    let maxY = result.max.y;
+    let maxZ = result.max.z;
+    for (let i = 0; i < items.length; i++) {
+      const currentBoxesIds = this._boxes.sampleOf(items[i]);
       if (currentBoxesIds) {
-        for (const currentBoxId of currentBoxesIds) {
-          const currentBox = this._boxes.get(currentBoxId);
-          result.union(currentBox);
+        for (let j = 0; j < currentBoxesIds.length; j++) {
+          const off = currentBoxesIds[j] * 6;
+          const x0 = boxes[off];
+          const y0 = boxes[off + 1];
+          const z0 = boxes[off + 2];
+          const x1 = boxes[off + 3];
+          const y1 = boxes[off + 4];
+          const z1 = boxes[off + 5];
+          if (x0 < minX) minX = x0;
+          if (y0 < minY) minY = y0;
+          if (z0 < minZ) minZ = z0;
+          if (x1 > maxX) maxX = x1;
+          if (y1 > maxY) maxY = y1;
+          if (z1 > maxZ) maxZ = z1;
         }
       }
     }
+    result.min.set(minX, minY, minZ);
+    result.max.set(maxX, maxY, maxZ);
   }
 
   getSpatialStructure() {
@@ -308,12 +357,13 @@ export class VirtualPropertiesController {
   }
 
   getItemsCategories(ids: Identifier[]) {
+    this.ensureCategoriesIndexed();
     const result: (string | null)[] = [];
 
     for (const id of ids) {
       const localId = this.convertToLocalId(id);
       if (localId === null) continue;
-      let category = this._items.get(localId)?.category ?? null;
+      let category = this._categoryByLocalId.get(localId) ?? null;
       if (category === null) {
         // If the item was created, return the created category
         const created = this._virtualModel.requestIndex.first(
@@ -331,25 +381,41 @@ export class VirtualPropertiesController {
   }
 
   getLocalIdsByGuids(guids: string[]) {
-    const result: (number | null)[] = [];
+    this.ensureGuidsIndexed();
+    const result: (number | null)[] = new Array(guids.length);
 
-    for (const guid of guids) {
-      const localId = this._guidToLocalIdMap.get(guid);
-      result.push(localId !== undefined ? localId : null);
+    for (let i = 0; i < guids.length; i++) {
+      const localId = this._guidToLocalIdMap.get(guids[i]);
+      result[i] = localId !== undefined ? localId : null;
     }
 
     return result;
   }
 
   getGuidsByLocalIds(localIds: number[]) {
-    const result: (string | null)[] = [];
+    this.ensureGuidsIndexed();
+    const result: (string | null)[] = new Array(localIds.length);
 
-    for (const id of localIds) {
-      const guid = this._items.get(id)?.guid;
-      result.push(guid !== undefined ? guid : null);
+    for (let i = 0; i < localIds.length; i++) {
+      const guid = this._localIdToGuidMap.get(localIds[i]);
+      result[i] = guid !== undefined ? guid : null;
     }
 
     return result;
+  }
+
+  getLocalIdsAndGuids() {
+    this.ensureGuidsIndexed();
+    const arr = this._model.localIdsArray();
+    if (!arr) return { localIds: new Uint32Array(0), guids: [] as (string | null)[] };
+    const localIds = new Uint32Array(arr);
+    const guids: (string | null)[] = new Array(localIds.length);
+    const map = this._localIdToGuidMap;
+    for (let i = 0; i < localIds.length; i++) {
+      const guid = map.get(localIds[i]);
+      guids[i] = guid !== undefined ? guid : null;
+    }
+    return { localIds, guids };
   }
 
   getAttributeNames() {
@@ -657,7 +723,9 @@ export class VirtualPropertiesController {
     }
 
     const localId =
-      typeof id === "number" ? id : this._guidToLocalIdMap.get(id) ?? null;
+      typeof id === "number"
+        ? id
+        : (this.ensureGuidsIndexed(), this._guidToLocalIdMap.get(id) ?? null);
 
     if (
       localId === null ||
@@ -669,7 +737,9 @@ export class VirtualPropertiesController {
     const [category] = this.getItemsCategories([localId]);
 
     const guid =
-      typeof id === "string" ? id : this._items.get(id)?.guid ?? null;
+      typeof id === "string"
+        ? id
+        : (this.ensureGuidsIndexed(), this._localIdToGuidMap.get(id) ?? null);
 
     const data: ItemData = {
       _category: { value: category },
@@ -907,7 +977,7 @@ export class VirtualPropertiesController {
       for (let index = 0; index < length; index++) {
         const currentCategory = this._model.categories(index);
         if (!currentCategory) continue;
-        const localId = this._model.localIds(index) as number;
+        const localId = arr ? arr[index] : (this._model.localIds(index) as number);
         let ids = map.get(currentCategory);
         if (!ids) {
           ids = [];
@@ -1271,23 +1341,10 @@ export class VirtualPropertiesController {
     return tree;
   }
 
-  private preindexGeometryIds() {
-    const geometries = this._model.meshes()!;
-    const length = geometries.meshesItemsLength();
-    for (let i = 0; i < length; i++) {
-      const localIdIndex = geometries.meshesItems(i)!;
-      const localId = this._model.localIds(localIdIndex);
-      if (localId === null) continue;
-      if (!this._localIdsToGeometryIds.has(localId)) {
-        this._localIdsToGeometryIds.set(localId, []);
-      }
-      this._localIdsToGeometryIds.get(localId)!.push(i);
-    }
-  }
-
   private convertToLocalId(id: Identifier) {
     const isLocalId = typeof id === "number";
     if (isLocalId) return id;
+    this.ensureGuidsIndexed();
     const localId = this._guidToLocalIdMap.get(id);
     if (localId === undefined) return null;
     return localId;

@@ -277,6 +277,14 @@ export class VirtualFragmentsModel {
     return this.properties.getGuidsByLocalIds(localIds);
   }
 
+  getLocalIdsAndGuids() {
+    return this.properties.getLocalIdsAndGuids();
+  }
+
+  hasGrids() {
+    return this._grids.hasGrids();
+  }
+
   /**
    * Returns the user-facing `localId` for each internal `itemId`,
    * preserving order. Used by GPU-readback pickers that recover item
@@ -867,8 +875,11 @@ export class VirtualFragmentsModel {
   }
 
   async setGeometryCacheBudget(bytes: number) {
-    this.tiles.setCacheBudget(bytes);
-    await this.tiles.flushTileRequests();
+    const evicted = this.tiles.setCacheBudget(bytes);
+    if (evicted) {
+      await this.tiles.flushTileRequests();
+    }
+    return evicted;
   }
 
   setLodMode(lodMode: LodMode) {

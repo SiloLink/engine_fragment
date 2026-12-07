@@ -21,6 +21,7 @@ export class ThreadViewRefresher extends ThreadController {
         clippingPlanes: MultithreadingHelper.planeSet(view.clippingPlanes),
         modelPlacement: MultithreadingHelper.transform(view.modelPlacement),
       });
+      this.thread.controllerManager?.updater?.wake();
     }
   }
 }

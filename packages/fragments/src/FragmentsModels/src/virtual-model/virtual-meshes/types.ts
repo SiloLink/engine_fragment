@@ -18,6 +18,8 @@ export interface TileBasicData {
   normalCount?: number;
   lodThickness?: number;
   lod?: CurrentLod;
+  /** False when positionCount/normalCount are fast upper bounds awaiting realization. */
+  exactCount?: boolean;
 }
 
 export type AnyTileBasicData = TileBasicData | TileBasicData[];
@@ -40,6 +42,8 @@ export interface TileData extends TileBasicData {
   geometriesLocation: number[];
   size: number;
   notVirtual: boolean;
+  exactLayout?: boolean;
+  cacheBytes?: number;
   usedMemory?: number;
   materialId?: number;
   location?: THREE.Vector3;

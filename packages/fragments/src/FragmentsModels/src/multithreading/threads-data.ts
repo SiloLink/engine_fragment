@@ -10,6 +10,8 @@ const DEFAULT_POOL = "__default__";
 export class ThreadsData {
   private readonly _modelThread = new Map<string, Thread>();
   private readonly _threadsModelAmount = new Map<Thread, number>();
+  private readonly _threadWeight = new Map<Thread, number>();
+  private readonly _modelWeight = new Map<string, number>();
   private readonly _threadPort = new Map<Thread, MessagePort>();
   private readonly _threadPath: string;
   private readonly _placeholder: Thread;
@@ -88,6 +90,15 @@ export class ThreadsData {
     const threadModelAmount = this.getAmountSafe(modelThread);
     const newModelAmount = threadModelAmount - 1;
     this.setAmount(modelThread, newModelAmount);
+    const weight = this._modelWeight.get(modelId) ?? 0;
+    if (weight > 0) {
+      const nextWeight = Math.max(
+        0,
+        (this._threadWeight.get(modelThread) ?? 0) - weight,
+      );
+      this._threadWeight.set(modelThread, nextWeight);
+    }
+    this._modelWeight.delete(modelId);
     this._modelThread.delete(modelId);
     this._modelGroup.delete(modelId);
   }
@@ -102,6 +113,7 @@ export class ThreadsData {
 
   deleteThread(thread: Thread) {
     this._threadsModelAmount.delete(thread);
+    this._threadWeight.delete(thread);
     this._threadPort.delete(thread);
     this._threadGroup.delete(thread);
     thread.terminate();
@@ -111,20 +123,53 @@ export class ThreadsData {
     return this._threadsModelAmount.size;
   }
 
+  recordModelWeight(thread: Thread, modelId: string, input: any) {
+    const weight = this.getInputWeight(input);
+    this._modelWeight.set(modelId, weight);
+    this._threadWeight.set(
+      thread,
+      (this._threadWeight.get(thread) ?? 0) + weight,
+    );
+  }
+
+  private getInputWeight(input: any): number {
+    if (
+      input?.modelData &&
+      typeof input.modelData.byteLength === "number" &&
+      input.modelData.byteLength > 0
+    ) {
+      return input.modelData.byteLength;
+    }
+    if (
+      input?.source &&
+      typeof input.source.expectedByteLength === "number" &&
+      input.source.expectedByteLength > 0
+    ) {
+      return input.source.expectedByteLength;
+    }
+    return 1;
+  }
+
   /**
-   * Round-robin balancing within the given group only. The default pool and
-   * each named group are independent, so a "data" model never lands on a
-   * "geometry" worker, and a default-pool model never lands on a reserved
-   * worker even if that worker is idle.
+   * Byte-weighted balancing within the given group only (breaking ties by
+   * lowest model count). The default pool and each named group are independent,
+   * so a "data" model never lands on a "geometry" worker, and a default-pool
+   * model never lands on a reserved worker even if that worker is idle.
    */
   balanceThreadLoad(input: any, group: string | undefined) {
     const target = group ?? DEFAULT_POOL;
     let lessBusyThread: Thread | null = null;
-    let modelAmount = Number.MAX_VALUE;
+    let bestWeight = Number.MAX_VALUE;
+    let bestAmount = Number.MAX_VALUE;
     for (const [thread, amount] of this._threadsModelAmount) {
       if (this._threadGroup.get(thread) !== target) continue;
-      if (amount < modelAmount) {
-        modelAmount = amount;
+      const weight = this._threadWeight.get(thread) ?? amount;
+      if (
+        weight < bestWeight ||
+        (weight === bestWeight && amount < bestAmount)
+      ) {
+        bestWeight = weight;
+        bestAmount = amount;
         lessBusyThread = thread;
       }
     }
@@ -133,7 +178,8 @@ export class ThreadsData {
         `Fragments: no worker available for thread group "${target}".`,
       );
     }
-    this._threadsModelAmount.set(lessBusyThread, modelAmount + 1);
+    this._threadsModelAmount.set(lessBusyThread, bestAmount + 1);
+    this.recordModelWeight(lessBusyThread, input.modelId, input);
     this._modelThread.set(input.modelId, lessBusyThread);
     return this._threadPort.get(lessBusyThread) as MessagePort;
   }

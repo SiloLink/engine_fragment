@@ -232,10 +232,30 @@ export type LoadProgressEvent = {
   /** The model this progress event belongs to. */
   modelId: string;
   /** Current loading stage. */
-  stage: "decompressing" | "parsing" | "generating" | "done";
+  stage: "downloading" | "decompressing" | "parsing" | "generating" | "done";
   /** Progress within the current stage, from 0 to 1. */
   progress: number;
 };
+
+/**
+ * Remote fragments source loaded directly inside a worker thread.
+ */
+export interface RemoteFragmentSource {
+  /** URL to fetch the fragments artifact from. */
+  url: string;
+  /** Optional expected byte length for integrity validation and worker load balancing. */
+  expectedByteLength?: number;
+  /** Optional browser CacheStorage bucket name. */
+  cacheName?: string;
+  /** Canonical cache key URL (without ephemeral signed query params). */
+  cacheKeyUrl?: string;
+  /** Optional cache key prefix for older versions of the same model to evict after write. */
+  cacheVersionPrefixUrl?: string;
+  /** Cache behavior: "default" reads/writes cache, "read-only" only reads, "bypass" skips cache. */
+  cacheMode?: "default" | "read-only" | "bypass";
+  /** Optional fetch credentials mode. */
+  credentials?: RequestCredentials;
+}
 
 /**
  * Enum representing the configuration class for an item in a Fragments model.

@@ -96,6 +96,13 @@ export class GridsManager {
     this.model = model;
   }
 
+  async hasGrids(): Promise<boolean> {
+    return (await this.model.threads.invoke(
+      this.model.modelId,
+      "hasGrids",
+    )) as boolean;
+  }
+
   async getGrids({ labels }: GridsConfig = {}) {
     let labelsNeedUpdate = false;
     let labelsNeedRepositioning = false;

@@ -228,6 +228,14 @@ export class DataManager {
     ]) as Promise<(string | null)[]>;
   }
 
+  async getLocalIdsAndGuids(model: FragmentsModel) {
+    return model.threads.invoke(
+      model.modelId,
+      "getLocalIdsAndGuids",
+      [],
+    ) as Promise<{ localIds: Uint32Array; guids: (string | null)[] }>;
+  }
+
   private async requestModelDelete(model: FragmentsModel) {
     await model.threads.fetch({
       class: MultiThreadingRequestClass.DELETE_MODEL,

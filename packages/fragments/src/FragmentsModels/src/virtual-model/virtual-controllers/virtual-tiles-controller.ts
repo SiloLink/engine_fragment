@@ -25,7 +25,6 @@ import {
   MultiBufferData,
   TransformHelper,
   MiscHelper,
-  BoxUtils,
 } from "../../utils";
 
 import { Connection } from "../../multithreading/connection";
@@ -210,8 +209,8 @@ export class VirtualTilesController {
   }
 
   /** Bounds only inactive geometry. Visible tiles are never cache victims. */
-  setCacheBudget(bytes: number) {
-    this._cache.setBudget(bytes);
+  setCacheBudget(bytes: number): boolean {
+    return this._cache.setBudget(bytes);
   }
 
   flushTileRequests() {
@@ -260,6 +259,7 @@ export class VirtualTilesController {
       throwIfAborted?.();
     }
     const step = Math.max(1, Math.floor(this._sampleAmount / 20));
+    let lastYield = performance.now();
     // Fill tiles in descending sample-dimension order (the same order the
     // cull sweep uses) instead of file order. A tile's index buffer is
     // laid out in insertion order and the per-sample LOD decision is
@@ -272,12 +272,18 @@ export class VirtualTilesController {
       this.generateSampleInTiles(this._samplesDimensions[i]);
       if (i % step === 0) {
         onProgress?.(i / this._sampleAmount);
-        // Yield the worker thread so progress messages get dispatched
-        // and pending ABORT_MODEL messages can be processed.
-        await new Promise<void>((resolve) => setTimeout(resolve, 0));
-        throwIfAborted?.();
+        // Yield periodically so progress messages get dispatched and pending
+        // ABORT_MODEL messages can be processed without hitting browser
+        // nested-timer clamping on every progress tick.
+        const now = performance.now();
+        if (i === 0 || now - lastYield >= 32) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+          throwIfAborted?.();
+          lastYield = performance.now();
+        }
       }
     }
+    throwIfAborted?.();
     this.setupTileVisibilityAndHighlight();
   }
 
@@ -548,13 +554,6 @@ export class VirtualTilesController {
     this.fetchSampleLodSize();
   }
 
-  private initSampleLod(id: number) {
-    this.fetchSampleAndRepresentation(id);
-    const mesh = this.fetchCurrentMesh();
-    this._sampleLodClass[id] = mesh.getLodClass();
-    this._sampleLodState[id] = CurrentLod.INVISIBLE;
-  }
-
   private fetchSampleAndRepresentation(id: number) {
     this.meshes.samples(id, this._temp.sample);
     this.meshes.representations(
@@ -574,10 +573,20 @@ export class VirtualTilesController {
   }
 
   private fetchSampleLodSize() {
+    const lodSizes = this._boxes.lodSizesArray;
+    const reprClasses = this._boxes.representationClassesArray;
+    const shellRepr = this._shells.getRepresentation();
+    const shellLodClass = this._shells.getLodClass();
     for (let i = 0; i < this._sampleAmount; i++) {
-      this.initSampleLod(i);
-      TransformHelper.getBox(this._temp.representation, this._temp.box);
-      this._sampleLodSize[i] = BoxUtils.getWidth(this._temp.box);
+      const rClass = reprClasses[i];
+      this._sampleLodClass[i] =
+        rClass === shellRepr
+          ? shellLodClass
+          : (
+              this._virtualMeshes.get(rClass) as VirtualMeshManager
+            ).getLodClass();
+      this._sampleLodState[i] = CurrentLod.INVISIBLE;
+      this._sampleLodSize[i] = lodSizes[i];
     }
   }
 
@@ -703,14 +712,98 @@ export class VirtualTilesController {
   }
 
   private processSamplesDimension() {
-    for (let i = 0; i < this._sampleAmount; i++) {
-      this._samplesDimensions[i] = i;
+    const count = this._sampleAmount;
+    const indices = this._samplesDimensions as Int32Array;
+    const dims = this._boxes.dimensionsArray;
+    for (let i = 0; i < count; i++) {
+      indices[i] = i;
     }
-    this._samplesDimensions.sort((a, b) => {
-      const bDimension = this._boxes.dimensionOf(b);
-      const aDimension = this._boxes.dimensionOf(a);
-      return bDimension - aDimension;
-    });
+    if (count <= 1) return;
+    // In-place iterative introsort-style quicksort over typed arrays avoids
+    // crossing the JS/C++ boundary on every comparison in TypedArray.sort.
+    const stack = new Int32Array(128);
+    let sp = 0;
+    stack[sp++] = 0;
+    stack[sp++] = count - 1;
+    while (sp > 0) {
+      const right = stack[--sp];
+      const left = stack[--sp];
+      if (right - left <= 24) {
+        for (let i = left + 1; i <= right; i++) {
+          const key = indices[i];
+          const keyDim = dims[key];
+          let j = i - 1;
+          while (j >= left) {
+            const cur = indices[j];
+            const curDim = dims[cur];
+            if (curDim > keyDim || (curDim === keyDim && cur < key)) break;
+            indices[j + 1] = cur;
+            j--;
+          }
+          indices[j + 1] = key;
+        }
+        continue;
+      }
+      // Median-of-three pivot
+      const mid = (left + right) >>> 1;
+      const a = indices[left];
+      const b = indices[mid];
+      const c = indices[right];
+      const da = dims[a];
+      const db = dims[b];
+      const dc = dims[c];
+      let pivotIdx = mid;
+      if (
+        (da > db || (da === db && a < b)) !==
+        (da > dc || (da === dc && a < c))
+      ) {
+        pivotIdx = left;
+      } else if (
+        (dc > db || (dc === db && c < b)) !==
+        (dc > da || (dc === da && c < a))
+      ) {
+        pivotIdx = right;
+      }
+      const pivot = indices[pivotIdx];
+      const pivotDim = dims[pivot];
+      indices[pivotIdx] = indices[right];
+      indices[right] = pivot;
+
+      let store = left;
+      for (let i = left; i < right; i++) {
+        const cur = indices[i];
+        const curDim = dims[cur];
+        if (curDim > pivotDim || (curDim === pivotDim && cur < pivot)) {
+          indices[i] = indices[store];
+          indices[store] = cur;
+          store++;
+        }
+      }
+      indices[right] = indices[store];
+      indices[store] = pivot;
+
+      const leftSize = store - 1 - left;
+      const rightSize = right - (store + 1);
+      if (leftSize > rightSize) {
+        if (leftSize > 0) {
+          stack[sp++] = left;
+          stack[sp++] = store - 1;
+        }
+        if (rightSize > 0) {
+          stack[sp++] = store + 1;
+          stack[sp++] = right;
+        }
+      } else {
+        if (rightSize > 0) {
+          stack[sp++] = store + 1;
+          stack[sp++] = right;
+        }
+        if (leftSize > 0) {
+          stack[sp++] = left;
+          stack[sp++] = store - 1;
+        }
+      }
+    }
   }
 
   private setupViewPlanes() {
@@ -843,43 +936,134 @@ export class VirtualTilesController {
     const faceIds = geometry.faceIdBuffer;
     const targetFaceIds = tile.faceIdBuffer;
     const matrix = this._temp.matrix.elements;
+    const m0 = matrix[0];
+    const m1 = matrix[1];
+    const m2 = matrix[2];
+    const m3 = matrix[3];
+    const m4 = matrix[4];
+    const m5 = matrix[5];
+    const m6 = matrix[6];
+    const m7 = matrix[7];
+    const m8 = matrix[8];
+    const m9 = matrix[9];
+    const m10 = matrix[10];
+    const m11 = matrix[11];
+    const m12 = matrix[12];
+    const m13 = matrix[13];
+    const m14 = matrix[14];
+    const m15 = matrix[15];
     const sampleOffset = sample.sample * 100;
+    const posLen = positions.length;
+    const isAffine = m3 === 0 && m7 === 0 && m11 === 0 && m15 === 1;
+    const isTranslationOnly =
+      isAffine &&
+      m0 === 1 &&
+      m5 === 1 &&
+      m10 === 1 &&
+      m1 === 0 &&
+      m2 === 0 &&
+      m4 === 0 &&
+      m6 === 0 &&
+      m8 === 0 &&
+      m9 === 0;
 
     // Transform each vertex once, sharing the remapped destination across its
     // attributes. Keep the arithmetic order of Vector3.applyMatrix4 and
     // transformDirection so the uploaded Float32/Int16 values stay identical.
-    for (let i = 0, oldVertex = 0; i < positions.length; i += 3, oldVertex++) {
-      const vertex =
-        vertexStart + (oldToNewVertex ? oldToNewVertex[oldVertex] : oldVertex);
-      const offset = vertex * 3;
-      const x = positions[i];
-      const y = positions[i + 1];
-      const z = positions[i + 2];
-      const w =
-        1 / (matrix[3] * x + matrix[7] * y + matrix[11] * z + matrix[15]);
-      targetPositions[offset] =
-        (matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12]) * w;
-      targetPositions[offset + 1] =
-        (matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13]) * w;
-      targetPositions[offset + 2] =
-        (matrix[2] * x + matrix[6] * y + matrix[10] * z + matrix[14]) * w;
-
-      if (targetNormals) {
-        const nx = normals![i];
-        const ny = normals![i + 1];
-        const nz = normals![i + 2];
-        const tx = matrix[0] * nx + matrix[4] * ny + matrix[8] * nz;
-        const ty = matrix[1] * nx + matrix[5] * ny + matrix[9] * nz;
-        const tz = matrix[2] * nx + matrix[6] * ny + matrix[10] * nz;
-        const inverseLength = 1 / (Math.sqrt(tx * tx + ty * ty + tz * tz) || 1);
-        targetNormals[offset] = tx * inverseLength * normalizationValue;
-        targetNormals[offset + 1] = ty * inverseLength * normalizationValue;
-        targetNormals[offset + 2] = tz * inverseLength * normalizationValue;
+    if (!oldToNewVertex && isTranslationOnly) {
+      const dstBase = vertexStart * 3;
+      if (m12 === 0 && m13 === 0 && m14 === 0) {
+        targetPositions.set(positions, dstBase);
+      } else {
+        for (let i = 0; i < posLen; i += 3) {
+          const offset = dstBase + i;
+          targetPositions[offset] = positions[i] + m12;
+          targetPositions[offset + 1] = positions[i + 1] + m13;
+          targetPositions[offset + 2] = positions[i + 2] + m14;
+        }
       }
-
+      if (targetNormals && normals) {
+        // Pure identity rotation preserves unit normals; copy normalized Int16 directly.
+        for (let i = 0; i < posLen; i += 3) {
+          const nx = normals[i];
+          const ny = normals[i + 1];
+          const nz = normals[i + 2];
+          const inverseLength =
+            1 / (Math.sqrt(nx * nx + ny * ny + nz * nz) || 1);
+          const offset = dstBase + i;
+          targetNormals[offset] = nx * inverseLength * normalizationValue;
+          targetNormals[offset + 1] = ny * inverseLength * normalizationValue;
+          targetNormals[offset + 2] = nz * inverseLength * normalizationValue;
+        }
+      }
       if (targetFaceIds && faceIds) {
-        // Distinguish the faces of separate instances of the same geometry.
-        targetFaceIds[vertex] = faceIds[oldVertex] + sampleOffset;
+        const vertCount = posLen / 3;
+        for (let v = 0; v < vertCount; v++) {
+          targetFaceIds[vertexStart + v] = faceIds[v] + sampleOffset;
+        }
+      }
+    } else if (!oldToNewVertex && isAffine) {
+      const dstBase = vertexStart * 3;
+      for (let i = 0, oldVertex = 0; i < posLen; i += 3, oldVertex++) {
+        const offset = dstBase + i;
+        const x = positions[i];
+        const y = positions[i + 1];
+        const z = positions[i + 2];
+        targetPositions[offset] = m0 * x + m4 * y + m8 * z + m12;
+        targetPositions[offset + 1] = m1 * x + m5 * y + m9 * z + m13;
+        targetPositions[offset + 2] = m2 * x + m6 * y + m10 * z + m14;
+
+        if (targetNormals) {
+          const nx = normals![i];
+          const ny = normals![i + 1];
+          const nz = normals![i + 2];
+          const tx = m0 * nx + m4 * ny + m8 * nz;
+          const ty = m1 * nx + m5 * ny + m9 * nz;
+          const tz = m2 * nx + m6 * ny + m10 * nz;
+          const inverseLength =
+            1 / (Math.sqrt(tx * tx + ty * ty + tz * tz) || 1);
+          targetNormals[offset] = tx * inverseLength * normalizationValue;
+          targetNormals[offset + 1] = ty * inverseLength * normalizationValue;
+          targetNormals[offset + 2] = tz * inverseLength * normalizationValue;
+        }
+
+        if (targetFaceIds && faceIds) {
+          targetFaceIds[vertexStart + oldVertex] =
+            faceIds[oldVertex] + sampleOffset;
+        }
+      }
+    } else {
+      for (let i = 0, oldVertex = 0; i < posLen; i += 3, oldVertex++) {
+        const vertex =
+          vertexStart +
+          (oldToNewVertex ? oldToNewVertex[oldVertex] : oldVertex);
+        const offset = vertex * 3;
+        const x = positions[i];
+        const y = positions[i + 1];
+        const z = positions[i + 2];
+        const w = isAffine ? 1 : 1 / (m3 * x + m7 * y + m11 * z + m15);
+        targetPositions[offset] = (m0 * x + m4 * y + m8 * z + m12) * w;
+        targetPositions[offset + 1] = (m1 * x + m5 * y + m9 * z + m13) * w;
+        targetPositions[offset + 2] = (m2 * x + m6 * y + m10 * z + m14) * w;
+
+        if (targetNormals) {
+          const nx = normals![i];
+          const ny = normals![i + 1];
+          const nz = normals![i + 2];
+          const tx = m0 * nx + m4 * ny + m8 * nz;
+          const ty = m1 * nx + m5 * ny + m9 * nz;
+          const tz = m2 * nx + m6 * ny + m10 * nz;
+          const inverseLength =
+            1 / (Math.sqrt(tx * tx + ty * ty + tz * tz) || 1);
+          targetNormals[offset] = tx * inverseLength * normalizationValue;
+          targetNormals[offset + 1] = ty * inverseLength * normalizationValue;
+          targetNormals[offset + 2] = tz * inverseLength * normalizationValue;
+        }
+
+        if (targetFaceIds && faceIds) {
+          // Distinguish the faces of separate instances of the same geometry.
+          targetFaceIds[vertex] = faceIds[oldVertex] + sampleOffset;
+        }
       }
     }
 
@@ -1138,7 +1322,7 @@ export class VirtualTilesController {
     this._temp.sampleGeometry.material = this._materials[materialId];
     this._temp.sampleGeometry.transform = this._temp.transform;
     this._temp.sampleGeometry.aabb = this._temp.boundingBox;
-    delete this._temp.sampleGeometry.geometries;
+    this._temp.sampleGeometry.geometries = undefined;
 
     const reprIndex = this._temp.sample.representation();
     const reprId = this.meshes.representationIds(reprIndex);
@@ -1223,6 +1407,7 @@ export class VirtualTilesController {
   }
 
   private tileCacheBytes(tile: TileData) {
+    if (tile.cacheBytes !== undefined) return tile.cacheBytes;
     const positions = tile.positionCount ?? 0;
     if (tile.objectClass === ObjectClass.LINE) {
       // Two endpoints per segment, plus the visibility byte and optional
@@ -1393,19 +1578,41 @@ export class VirtualTilesController {
     tile: TileData,
     lod: CurrentLod,
   ) {
-    this._tileIdGenerator.reset();
-    this.processTileDataId(tile, material, lod);
-    const box = this.processTileSpatialId(sample, lod);
-    this.processTileDimensionId(box);
-    return this._tileIdGenerator.value;
-  }
+    const gen = this._tileIdGenerator;
+    gen.reset();
+    gen.computeInt(tile.objectClass !== undefined ? tile.objectClass : 0);
+    gen.computeInt(material);
+    gen.computeInt(lod);
 
-  private processTileDataId(tile: TileData, material: number, lod: CurrentLod) {
-    this._tileIdGenerator.compute(
-      tile.objectClass !== undefined ? tile.objectClass : 0,
-    );
-    this._tileIdGenerator.compute(material);
-    this._tileIdGenerator.compute(lod);
+    const boxes = this._boxes.boxesArray;
+    const off = sample * 6;
+    const minX = boxes[off];
+    const minY = boxes[off + 1];
+    const minZ = boxes[off + 2];
+    const maxX = boxes[off + 3];
+    const maxY = boxes[off + 4];
+    const maxZ = boxes[off + 5];
+
+    const x = (minX + maxX) * 0.5;
+    const y = (minY + maxY) * 0.5;
+    const z = (minZ + maxZ) * 0.5;
+    const tileDimension = this.getTileDimension(lod);
+    gen.computeNumber(x - (x % tileDimension));
+    gen.computeNumber(y - (y % tileDimension));
+    gen.computeNumber(z - (z % tileDimension));
+
+    const dx = maxX - minX;
+    const dy = maxY - minY;
+    const dz = maxZ - minZ;
+    const size = dx * dx + dy * dy + dz * dz;
+    const sizeCategory =
+      size > this._params.mediumTileSize
+        ? TileDimension.LARGE
+        : size > this._params.smallTileSize
+          ? TileDimension.MEDIUM
+          : TileDimension.SMALL;
+    gen.computeInt(sizeCategory);
+    return gen.value;
   }
 
   private deleteGeometry(tileId: number) {
@@ -1417,7 +1624,8 @@ export class VirtualTilesController {
     });
   }
 
-  private processTileSpatialId(sample: number, lod: CurrentLod) {
+  /** @internal */
+  processTileSpatialId(sample: number, lod: CurrentLod) {
     const box = this._boxes.get(sample);
     box.getCenter(this._temp.tileCenter);
     const x = this._temp.tileCenter.x;
@@ -1460,13 +1668,9 @@ export class VirtualTilesController {
     return tileDimension;
   }
 
-  private processTileDimensionId(box: THREE.Box3) {
-    const sizeCategory = this.getTileDimensionClass(box);
-    this._tileIdGenerator.compute(sizeCategory);
-  }
-
   private tileAppend(a: TileData, b: TileData, sample: number, id: number) {
     this.addBasicTileData(a, sample, id);
+    if (b.exactCount === false) a.exactLayout = false;
     this.tileAppendAttribute(a, b, "indexCount", false);
     this.tileAppendAttribute(a, b, "positionCount", false);
     this.tileAppendAttribute(a, b, "normalCount", false);
@@ -1478,20 +1682,30 @@ export class VirtualTilesController {
     material: number,
     tiles: TileData | TileData[],
   ) {
+    if (!Array.isArray(tiles)) {
+      if (tiles.objectClass === ObjectClass.SHELL && !tiles.indexCount) {
+        return undefined as any;
+      }
+      const tileId = this.newTileId(sample, material, tiles);
+      const tile = this.getTileWhenSamplePut(tileId, tiles, material);
+      this.tileAppend(tile, tiles, sample, 0);
+      return tileId;
+    }
+
     let tileIds: number | number[] = undefined as any;
-    const onSamplePut = (tileData: TileData, id: number) => {
+    for (let id = 0; id < tiles.length; id++) {
+      const tileData = tiles[id];
       // A SHELL chunk without triangles (e.g. an empty shell) has nothing to
       // draw. Keeping it out of every tile means it is never realized or
       // sent, and never provides the tile origin.
       if (tileData.objectClass === ObjectClass.SHELL && !tileData.indexCount) {
-        return;
+        continue;
       }
       const tileId = this.newTileId(sample, material, tileData);
       tileIds = this.getTileIdsWhenSamplePut(tileIds, tileId);
       const tile = this.getTileWhenSamplePut(tileId, tileData, material);
       this.tileAppend(tile, tileData, sample, id);
-    };
-    MiscHelper.forEach(tiles, onSamplePut);
+    }
     return tileIds;
   }
 
@@ -1643,6 +1857,72 @@ export class VirtualTilesController {
   }
 
   private constructTile(tile: TileData) {
+    tile.optimizedLayoutBySample ??= new Map();
+    tile.optimizedLayoutBySample.clear();
+    const isStart = !tile.location;
+    const needsExactShellLayout = tile.exactLayout === false;
+
+    if (needsExactShellLayout) {
+      // Keep the pre-realization cache estimate fixed so geometryCacheSize
+      // stays invariant across realization, hiding, and eviction.
+      tile.cacheBytes ??= this.tileCacheBytes(tile);
+      const fetchedGeometries = new Array<any>(tile.sampleSpans.size);
+      let entryIndex = 0;
+      let totalPositionCount = 0;
+      let totalNormalCount = 0;
+      for (const [id, span] of tile.sampleSpans) {
+        this.fetchSampleAndRepresentation(id);
+        const mesh = this.fetchCurrentMesh();
+        const geoms = this.meshData(mesh, true, tile.lod!);
+        fetchedGeometries[entryIndex++] = geoms;
+        const end = span.start + span.count;
+        for (let position = span.start; position < end; position++) {
+          const geom = this.getSampleGeometries(
+            { geometries: geoms },
+            tile.geometriesLocation[position],
+          );
+          tile.vertexLocation[position] = totalPositionCount / 3;
+          totalPositionCount += geom.positionCount!;
+          totalNormalCount += geom.normalCount!;
+        }
+      }
+      tile.positionCount = totalPositionCount;
+      tile.normalCount = totalNormalCount;
+      tile.exactLayout = true;
+
+      tile.positionBuffer = new Float32Array(tile.positionCount);
+      tile.usedMemory = tile.positionBuffer.byteLength;
+      this.setTileBuffer(tile, "index", true);
+      this.setTileBuffer(tile, "normal", false);
+      this.setTileShellBuffer(tile);
+      tile.faceIdBuffer = new Uint32Array(tile.positionCount / 3);
+      tile.usedMemory += tile.faceIdBuffer.byteLength;
+
+      entryIndex = 0;
+      for (const [id, span] of tile.sampleSpans) {
+        tile.optimizedLayoutBySample.set(
+          id,
+          this.shouldUseOptimizedLayout(tile, id),
+        );
+        this.fetchSampleAndRepresentation(id);
+        const sample = this.sampleTemplate(id);
+        sample.geometries = fetchedGeometries[entryIndex++];
+        if (sample.geometries) {
+          const end = span.start + span.count;
+          for (let position = span.start; position < end; position++) {
+            this.buildSampleInTile(
+              tile,
+              position,
+              sample,
+              isStart && position === span.start,
+              id,
+            );
+          }
+        }
+      }
+      return;
+    }
+
     if (tile.positionBuffer === undefined) {
       tile.positionBuffer = new Float32Array(tile.positionCount!);
       tile.usedMemory = tile.positionBuffer.byteLength;
@@ -1652,9 +1932,6 @@ export class VirtualTilesController {
       tile.faceIdBuffer = new Uint32Array(tile.positionCount! / 3);
       tile.usedMemory += tile.faceIdBuffer.byteLength;
     }
-    tile.optimizedLayoutBySample ??= new Map();
-    tile.optimizedLayoutBySample.clear();
-    const isStart = !tile.location;
     for (const [id, span] of tile.sampleSpans) {
       tile.optimizedLayoutBySample.set(
         id,
@@ -1782,22 +2059,6 @@ export class VirtualTilesController {
     const viewDimension = this.getViewDimension(distance);
     const screenDimension = dimension / viewDimension;
     return screenDimension * this._virtualView.viewSize;
-  }
-
-  private getTileDimensionClass(box: THREE.Box3) {
-    const size = box.min.distanceToSquared(box.max);
-    const small = this._params.smallTileSize;
-    const medium = this._params.mediumTileSize;
-
-    if (size > medium) {
-      return TileDimension.LARGE;
-    }
-
-    if (size > small) {
-      return TileDimension.MEDIUM;
-    }
-
-    return TileDimension.SMALL;
   }
 
   private getViewDimension(distance: number) {

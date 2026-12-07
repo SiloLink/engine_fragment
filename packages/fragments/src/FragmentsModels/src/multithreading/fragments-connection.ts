@@ -162,6 +162,7 @@ export class FragmentsConnection extends Connection {
     const newThread = MultithreadingHelper.newThread(url, this._classicWorker);
     this.setupThread(newThread);
     this._data.setAmount(newThread, 1);
+    this._data.recordModelWeight(newThread, input.modelId, input);
     this._data.setThreadGroup(newThread, group);
     this._data.set(input.modelId, newThread);
     return this._data.getPort(newThread);
