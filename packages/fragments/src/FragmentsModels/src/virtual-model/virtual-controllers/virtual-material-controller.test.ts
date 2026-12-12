@@ -63,7 +63,7 @@ describe("preserved material definitions", () => {
     expect(definitions).toHaveLength(3);
   });
 
-  test("a reused color override preserves each original opacity", () => {
+  test("a reused color override paints every surface opaque, whatever its material", () => {
     const { controller, renderer } = harness();
     const bases = controller.transfer([original(1), original(0.2)]);
     const override = {
@@ -74,7 +74,9 @@ describe("preserved material definitions", () => {
     const [a, b] = controller.transfer([override, { ...override }]);
     expect(a).toBe(b);
     expect(renderer.getHighlightProps(a, bases[0], "model")?.opacity).toBe(1);
-    expect(renderer.getHighlightProps(b, bases[1], "model")?.opacity).toBe(0.2);
+    const painted = renderer.getHighlightProps(b, bases[1], "model");
+    expect([painted?.opacity, painted?.transparent]).toEqual([1, false]);
+    expect(controller.isOpaque(bases[1], b)).toBe(true);
   });
 
   test("does not alias different depth, transparency, custom ID or inheritance semantics", () => {
@@ -102,7 +104,7 @@ describe("preserved material definitions", () => {
   });
 });
 
-describe("a color on a fully transparent material", () => {
+describe("a color on a transparent material", () => {
   const painted = (extra: Partial<MaterialDefinition> = {}) =>
     ({
       color: new THREE.Color(0, 1, 0),
@@ -121,7 +123,7 @@ describe("a color on a fully transparent material", () => {
     ],
   } as Partial<MaterialDefinition>);
 
-  test("is drawn opaque, and only there", () => {
+  test("is drawn opaque, whatever the material's opacity", () => {
     const { controller, renderer } = harness();
     const [hidden, glass, solid] = controller.transfer([
       original(0),
@@ -138,13 +140,14 @@ describe("a color on a fully transparent material", () => {
       return [opacity, transparent];
     };
     expect(props(hidden)).toEqual([1, false]);
-    expect(props(glass)).toEqual([0.2, true]);
+    expect(props(glass)).toEqual([1, false]);
     expect(props(solid)).toEqual([1, false]);
-    // The tile split draws it with the opaque surfaces.
+    // The tile split draws them with the opaque surfaces.
     expect(controller.isOpaque(hidden, color)).toBe(true);
-    expect(controller.isOpaque(glass, color)).toBe(false);
-    // Unpainted, it stays as the model has it.
+    expect(controller.isOpaque(glass, color)).toBe(true);
+    // Unpainted, each stays as the model has it.
     expect(controller.isOpaque(hidden)).toBe(false);
+    expect(controller.isOpaque(glass)).toBe(false);
   });
 
   test("keeps an opacity stated with the color", () => {

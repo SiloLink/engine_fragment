@@ -22,10 +22,10 @@ export class MaterialUtils {
         (combined as any)[property] = (definition as any)[property];
       }
     }
-    // A color painted on a fully transparent material would not show, so the
-    // surface counts as opaque unless the highlight states an opacity itself.
+    // A painted color covers the surface: it is opaque whatever the material's
+    // own opacity, unless the highlight states an opacity itself. Seeing
+    // through a painted surface is asked for with an opacity, never inherited.
     if (
-      original.opacity === 0 &&
       definition.opacity === undefined &&
       definition.color !== undefined &&
       _explicitProps?.includes("color")

@@ -25722,7 +25722,7 @@ class MaterialUtils {
         combined[property] = definition[property];
       }
     }
-    if (original.opacity === 0 && definition.opacity === void 0 && definition.color !== void 0 && _explicitProps?.includes("color")) {
+    if (definition.opacity === void 0 && definition.color !== void 0 && _explicitProps?.includes("color")) {
       combined.opacity = 1;
       combined.transparent = false;
     }
