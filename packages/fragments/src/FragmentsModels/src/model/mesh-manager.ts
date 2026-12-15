@@ -125,6 +125,11 @@ export class MeshManager {
     });
   }
 
+  /** Latest requested view across all models, including pending requests. */
+  get viewRevision() {
+    return this._nextViewRevision;
+  }
+
   beginViewUpdate(model: FragmentsModel) {
     const revision = ++this._nextViewRevision;
     const state = this._views.get(model);

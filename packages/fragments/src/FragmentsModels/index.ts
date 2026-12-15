@@ -187,7 +187,10 @@ export class FragmentsModels {
 
   private _isDisposed = false;
   private _autoRedrawInterval: any = null;
-  private _lastUpdate = 0;
+  // Throttle view sampling even when all signatures match. Only a
+  // dispatched view or a forced fence should delay the next forced call.
+  private _lastPoll = -Infinity;
+  private _lastUpdate = -Infinity;
   private _pendingForcedUpdate: Promise<void> | null = null;
   // Handle and resolver of the coalesced forced update, kept so dispose()
   // can cancel the timer and still release whoever is awaiting it.
@@ -564,12 +567,15 @@ export class FragmentsModels {
     }
     const now = performance.now();
     const elapsed = now - this._lastUpdate;
-    if (elapsed < this.settings.maxUpdateRate) {
+    const rate = this.settings.maxUpdateRate;
+    if (
+      this._pendingForcedUpdate ||
+      elapsed < rate ||
+      (!force && now - this._lastPoll < rate)
+    ) {
       if (!force) {
-        // Keep the poll alive: view changes are detected by these
-        // periodic checks, so a throttled call must still leave a
-        // scheduled one behind. Cheap — no worker traffic happens
-        // until a view actually changes.
+        // A pending forced refresh also covers a poll due at the same
+        // deadline. Don't dispatch both when the poll timer fires first.
         this.scheduleNextUpdate();
         return;
       }
@@ -583,7 +589,7 @@ export class FragmentsModels {
       // are released when that one has settled, which covers all the
       // RPCs they could have been waiting for.
       if (!this._pendingForcedUpdate) {
-        const delay = this.settings.maxUpdateRate - elapsed + 1;
+        const delay = rate - elapsed + 1;
         this._pendingForcedUpdate = new Promise<void>((resolve, reject) => {
           this._pendingForcedResolve = resolve;
           this._pendingForcedTimer = setTimeout(() => {
@@ -603,7 +609,9 @@ export class FragmentsModels {
     if (this._isDisposed) {
       return;
     }
-    this._lastUpdate = performance.now();
+    const started = performance.now();
+    this._lastPoll = started;
+    const revision = this.models.viewRevision;
 
     // Update the virtual view for all models. Unforced refreshes are
     // skipped per model when its view is unchanged (no RPC at all);
@@ -612,6 +620,12 @@ export class FragmentsModels {
     const modelUpdates: Promise<void>[] = [];
     for (const model of this.models.list.values()) {
       modelUpdates.push(model._refreshView(force));
+    }
+    // Every dispatch reserves its revision before yielding to the worker,
+    // including edited models. Count it now so overlapping calls are limited
+    // even while the worker is still processing the first request.
+    if (force || revision !== this.models.viewRevision) {
+      this._lastUpdate = started;
     }
     await Promise.all(modelUpdates);
 
