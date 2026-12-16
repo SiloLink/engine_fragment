@@ -30,6 +30,89 @@ describe("SiloLink Fragments runtime contracts", () => {
     expect(getTileDimension.call(controller, CurrentLod.GEOMETRY)).toBe(320);
   });
 
+  function createView() {
+    const fragments = new FragmentsModels("worker-url");
+    fragments.settings.maxUpdateRate = 100;
+    const camera = new THREE.PerspectiveCamera();
+    const fetch = vi.fn(async () => {});
+    const model = new FragmentsModel(
+      "model",
+      fragments.models,
+      { fetch, activeThreadCount: 1 } as never,
+      fragments.editor,
+    );
+    model.useCamera(camera, 1000);
+    fragments.models.list.set(model.modelId, model);
+    const finish = vi
+      .spyOn(fragments.models, "forceUpdateFinish")
+      .mockResolvedValue();
+    return { fragments, camera, model, fetch, finish };
+  }
+
+  it("keeps polling idle views without delaying the next forced refresh", async () => {
+    vi.useFakeTimers();
+    const { fragments, model, fetch, finish } = createView();
+    const refresh = vi.spyOn(model, "_refreshView");
+    await vi.advanceTimersByTimeAsync(101);
+    await fragments.update();
+    await vi.advanceTimersByTimeAsync(202);
+    await fragments.update();
+    expect(refresh).toHaveBeenCalledTimes(3);
+    expect(fetch).toHaveBeenCalledOnce();
+
+    const forced = fragments.update(true);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    await forced;
+    expect(finish).toHaveBeenCalledOnce();
+  });
+
+  it("throttles a moving view even while the worker is responding", async () => {
+    vi.useFakeTimers();
+    const { fragments, camera, fetch, finish } = createView();
+    await vi.advanceTimersByTimeAsync(101);
+    await fragments.update();
+    camera.position.x = 5;
+    camera.updateMatrixWorld();
+    let release!: () => void;
+    fetch.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        release = resolve;
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(101);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    const forced = fragments.update(true);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    release();
+    await vi.advanceTimersByTimeAsync(81);
+    await forced;
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(finish).toHaveBeenCalledOnce();
+  });
+
+  it("lets a queued forced refresh cover a camera poll at the same deadline", async () => {
+    vi.useFakeTimers();
+    const { fragments, camera, fetch, finish } = createView();
+    await vi.advanceTimersByTimeAsync(101);
+    await fragments.update();
+    camera.position.x = 5;
+    camera.updateMatrixWorld();
+    await vi.advanceTimersByTimeAsync(101);
+    expect(fetch).toHaveBeenCalledTimes(2);
+
+    const first = fragments.update(true);
+    const next = fragments.update(true);
+    camera.position.x = 10;
+    camera.updateMatrixWorld();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    await Promise.all([first, next]);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(finish).toHaveBeenCalledOnce();
+  });
+
   it("rate-limits ordinary refreshes without skipping a forced fence", async () => {
     vi.useFakeTimers();
     const refreshView = vi.fn(async () => undefined);
