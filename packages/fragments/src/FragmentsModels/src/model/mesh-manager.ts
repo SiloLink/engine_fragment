@@ -4,7 +4,6 @@ import { MaterialManager } from "./material-manager";
 import {
   TileRequestClass,
   ObjectClass,
-  CurrentLod,
   BIMMesh,
   CompactIndexRuns,
 } from "./model-types";
@@ -472,33 +471,17 @@ export class MeshManager {
   }
 
   private updateStatus(mesh: BIMMesh, request: any) {
-    const {
-      tileData: { highlightData, visibilityData },
-      currentLod,
-    } = request;
-
     const { geometry } = mesh;
     this.updateIndices(geometry, request.indexUpdates);
     geometry.clearGroups();
-
-    if (
-      currentLod !== CurrentLod.WIRES &&
-      this.applyCompactIndex(geometry, visibilityData, !!highlightData)
-    ) {
+    if (mesh instanceof LODMesh) {
+      this.lod.processMesh(mesh, request);
+      if (request.tileData.highlightData) {
+        this.lod.applyHighlight(mesh, request);
+      }
       return;
     }
-
-    this.lod.processMesh(mesh, request);
-
-    if (!highlightData) return;
-
-    if (currentLod === CurrentLod.WIRES) {
-      this.lod.applyHighlight(mesh as LODMesh, request);
-      return;
-    }
-
-    const materials = this.materials.createHighlights(mesh, request);
-    mesh.material = materials;
+    this.layoutShellTile(mesh, request);
   }
 
   private updateIndices(
@@ -520,79 +503,171 @@ export class MeshManager {
   }
 
   /**
-   * Minimum number of visibility runs before a shell tile switches from
-   * one geometry.group per run (one draw call each) to a compacted index
-   * buffer drawn with a single call. Small run counts stay on the group
-   * path: the copy is not worth it and highlights need groups anyway.
+   * The fewest draw calls packing must save before a SHELL tile draws a
+   * packed copy of its index instead of groups over its full index. Saving
+   * fewer is not worth rewriting and uploading the index on each update.
    */
-  private static readonly compactMinRuns = 3;
+  private static readonly compactMinSavedDraws = 2;
 
   /**
-   * Rewrite the tile's GPU index with just the visible runs so the whole
-   * tile is one draw call. Returns false (after restoring the full index
-   * if it was compacted before) when the group path must be used:
-   * LOD/wire meshes, tiles without a CPU index copy, highlighted tiles
-   * (highlight groups address the full index) and tiles with few runs.
-   * The packing is published as `userData.compactRuns`, so renderers that
-   * draw item chunks of the full index find them in the packed one.
+   * Lays out the draws of a SHELL tile. Its reference order draws each
+   * visible run in the tile's own material, then each highlighted run in the
+   * material of its highlight, both in index order; a tile without
+   * highlights draws three or more visible runs at once. The layout renders
+   * what that order renders:
+   *
+   * - three.js draws the opaque groups of a mesh by material, so all runs of
+   *   an opaque material are one draw, in reference order.
+   * - Transparent groups blend in the order they are drawn. A material that
+   *   is transparent, or that an opacity group can make transparent without
+   *   a tile update, keeps the reference order. Its consecutive draws join
+   *   only when it is single-sided: a double-sided transparent draw renders
+   *   all its back faces before its front faces.
+   *
+   * Unpacked, a draw needs a group per stretch of adjacent runs in the full
+   * index. The tile packs when that would split a double-sided draw, or when
+   * packing saves at least {@link compactMinSavedDraws} draws: the runs of
+   * each draw are then copied next to each other into a working copy of the
+   * index. The packing is published as `userData.compactRuns`, so renderers
+   * that draw item chunks of the full index find them in it.
    */
-  private applyCompactIndex(
-    geometry: THREE.BufferGeometry,
-    visibilityData:
-      | { position: ArrayLike<number>; size: ArrayLike<number> }
-      | undefined,
-    hasHighlight: boolean,
-  ) {
-    const full = geometry.userData.fullIndex as
-      | Uint16Array
-      | Uint32Array
-      | undefined;
-    const index = geometry.index;
-    if (!full || !index) return false;
+  private layoutShellTile(mesh: THREE.Mesh, request: any) {
+    const { geometry } = mesh;
+    const { visibilityData, highlightData, highlightIds } = request.tileData;
+    const full = geometry.userData.fullIndex as Uint16Array | Uint32Array;
+    const base = (mesh.material as THREE.Material[])[0];
+    const visible: number = visibilityData?.position.length ?? 0;
+    const highlighted: number = highlightData?.position.length ?? 0;
 
-    const runs = visibilityData ? visibilityData.position.length : 0;
-    if (hasHighlight || runs < MeshManager.compactMinRuns) {
+    // The runs that draw anything, in reference order.
+    const starts = new Uint32Array(visible + highlighted);
+    const counts = new Uint32Array(visible + highlighted);
+    const runMaterials: THREE.Material[] = [];
+    const addRun = (start: number, size: number, material: THREE.Material) => {
+      const end =
+        size === this.white ? full.length : Math.min(full.length, start + size);
+      if (end <= start) return;
+      starts[runMaterials.length] = start;
+      counts[runMaterials.length] = end - start;
+      runMaterials.push(material);
+    };
+    for (let i = 0; i < visible; i++) {
+      addRun(visibilityData.position[i], visibilityData.size[i], base);
+    }
+    const visibleRuns = runMaterials.length;
+    const highlights = new Map<number, THREE.Material | undefined>();
+    for (let i = 0; i < highlighted; i++) {
+      const id = highlightIds[i];
+      if (!highlights.has(id)) {
+        highlights.set(id, this.materials.getHighlightMaterial(id, request));
+      }
+      const material = highlights.get(id);
+      if (!material) continue;
+      addRun(highlightData.position[i], highlightData.size[i], material);
+    }
+    const runs = runMaterials.length;
+    const oneVisibleDraw = !highlightData && visible >= 3;
+
+    type Draw = { slot: number; runs: number[]; mustStayWhole: boolean };
+    const draws: Draw[] = [];
+    const materials: THREE.Material[] = [base];
+    const slots = new Map<THREE.Material, number>([[base, 0]]);
+    const opaqueDraws = new Map<THREE.Material, Draw>();
+    let lastOrdered: Draw | undefined;
+    for (let i = 0; i < runs; i++) {
+      const material = runMaterials[i];
+      let slot = slots.get(material);
+      if (slot === undefined) {
+        slot = materials.push(material) - 1;
+        slots.set(material, slot);
+      }
+      const doubleSided = material.side === THREE.DoubleSide;
+      let draw: Draw | undefined;
+      if (!material.transparent && !this.materials.hasOpacityGroup(material)) {
+        draw = opaqueDraws.get(material);
+        if (!draw) {
+          draw = { slot, runs: [], mustStayWhole: false };
+          opaqueDraws.set(material, draw);
+          draws.push(draw);
+        }
+      } else if (
+        lastOrdered?.slot === slot &&
+        (!doubleSided || oneVisibleDraw)
+      ) {
+        draw = lastOrdered;
+      } else {
+        draw = { slot, runs: [], mustStayWhole: doubleSided };
+        lastOrdered = draw;
+        draws.push(draw);
+      }
+      draw.runs.push(i);
+    }
+    mesh.material = materials;
+
+    const stretches: [start: number, count: number, slot: number][] = [];
+    let unpackedSplitsDraw = false;
+    for (const draw of draws) {
+      const first = stretches.length;
+      for (const i of draw.runs) {
+        const last = stretches[stretches.length - 1];
+        if (stretches.length > first && last[0] + last[1] === starts[i]) {
+          last[1] += counts[i];
+        } else {
+          stretches.push([starts[i], counts[i], draw.slot]);
+        }
+      }
+      if (draw.mustStayWhole && stretches.length - first > 1) {
+        unpackedSplitsDraw = true;
+      }
+    }
+    const packingSaves = stretches.length - draws.length;
+    if (
+      !unpackedSplitsDraw &&
+      packingSaves < MeshManager.compactMinSavedDraws
+    ) {
       this.restoreFullIndex(geometry, full);
-      return false;
+      for (const [start, count, slot] of stretches) {
+        geometry.addGroup(start, count, slot);
+      }
+      return;
     }
 
-    // Keep the full index immutable. Only tiles using compaction need a
-    // writable copy. Reuse it for the tile's lifetime, including across
-    // highlight/group updates, to avoid allocating on every transition.
+    // Keep the full index immutable: only tiles that pack need a writable
+    // copy. Reuse it for the tile's lifetime to avoid allocating on every
+    // transition.
+    const index = geometry.index!;
     if (index.array === full) index.array = full.slice();
     const target = index.array as Uint16Array | Uint32Array;
-    const { position, size } = visibilityData!;
-    const packedStarts = new Uint32Array(runs);
-    const packedCounts = new Uint32Array(runs);
-    const packedOffsets = new Uint32Array(runs);
+    const offsets = new Uint32Array(runs);
     let packed = 0;
-    let count = 0;
-    for (let i = 0; i < runs; i++) {
-      const start = position[i];
-      const isWhite = size[i] === this.white;
-      const end = isWhite
-        ? full.length
-        : Math.min(full.length, start + size[i]);
-      if (end <= start) continue;
-      target.set(full.subarray(start, end), count);
-      packedStarts[packed] = start;
-      packedCounts[packed] = end - start;
-      packedOffsets[packed] = count;
-      packed++;
-      count += end - start;
+    for (const draw of draws) {
+      const first = packed;
+      for (const i of draw.runs) {
+        target.set(full.subarray(starts[i], starts[i] + counts[i]), packed);
+        offsets[i] = packed;
+        packed += counts[i];
+      }
+      geometry.addGroup(first, packed - first, draw.slot);
     }
-
     index.needsUpdate = true;
-    geometry.setDrawRange(0, count);
-    geometry.addGroup(0, count, 0);
+    geometry.setDrawRange(0, packed);
     geometry.userData.compactIndex = true;
+
+    // Visible and highlighted runs each ascend and never overlap: merging
+    // them lists the packing in full-index order.
     const packing: CompactIndexRuns = {
-      start: packedStarts.subarray(0, packed),
-      count: packedCounts.subarray(0, packed),
-      offset: packedOffsets.subarray(0, packed),
+      start: new Uint32Array(runs),
+      count: new Uint32Array(runs),
+      offset: new Uint32Array(runs),
     };
+    for (let k = 0, v = 0, h = visibleRuns; k < runs; k++) {
+      const i =
+        h === runs || (v < visibleRuns && starts[v] < starts[h]) ? v++ : h++;
+      packing.start[k] = starts[i];
+      packing.count[k] = counts[i];
+      packing.offset[k] = offsets[i];
+    }
     geometry.userData.compactRuns = packing;
-    return true;
   }
 
   private restoreFullIndex(
@@ -608,7 +683,7 @@ export class MeshManager {
     delete geometry.userData.compactRuns;
   }
 
-  // TODO: Deduplicate with other white values (LODManager, MaterialManager)
+  /** A run size that reaches the end of the tile's index. */
   private readonly white = 0xffffffff;
 
   private cleanAttributeMemory(geometry: THREE.BufferGeometry, name: string) {
@@ -636,10 +711,10 @@ export class MeshManager {
       throw new Error("Fragments: no indices provided to create the mesh.");
     }
     // Unlike positions/normals, the index array is kept on the CPU: it is
-    // the source for compacting the visible ranges of a tile into a
-    // single draw call (see applyCompactIndex). The attribute shares this
-    // array until compaction needs a writable copy of the same type and
-    // length, so the GL buffer never has to be reallocated.
+    // the source for packing the drawn runs of a tile into one draw call
+    // per material (see layoutShellTile). The attribute shares this array
+    // until packing needs a writable copy of the same type and length, so
+    // the GL buffer never has to be reallocated.
     const full = indices as Uint16Array | Uint32Array;
     geometry.setIndex(new THREE.BufferAttribute(full, 1));
     geometry.userData.fullIndex = full;

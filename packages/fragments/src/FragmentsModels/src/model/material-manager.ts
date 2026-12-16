@@ -4,7 +4,6 @@ import {
   ObjectClass,
   MaterialDefinition,
   CurrentLod,
-  BIMMesh,
   BIMMaterial,
   MaterialData,
 } from "./model-types";
@@ -26,13 +25,13 @@ export class MaterialManager {
   private readonly _modelMaterialMapping = new Map<string, Set<number>>();
   private readonly _definitions = new Map<string, MaterialDefinition[]>();
   private readonly _idGenerator = new CRC();
-  private readonly white = 0xffffffff;
   private _nextTileMaterialId = 0;
   private readonly _tileMaterialIds = new WeakMap<THREE.Material, number>();
   private readonly _opacityGroups = new Map<
     string,
     Map<number, LiveOpacityState>
   >();
+  private readonly _groupedMaterials = new WeakSet<THREE.Material>();
 
   createOpacityGroup(
     modelId: string,
@@ -83,6 +82,14 @@ export class MaterialManager {
       opacity,
       transparent: (group.relative && definition.transparent) || opacity < 1,
     };
+  }
+
+  /**
+   * Whether an opacity group can change the material's opacity, and with it
+   * whether the material is transparent, without a tile update.
+   */
+  hasOpacityGroup(material: THREE.Material) {
+    return this._groupedMaterials.has(material);
   }
 
   /** Whether the definition's opacity group currently fades it below 1. */
@@ -210,38 +217,20 @@ export class MaterialManager {
     }
   }
 
-  createHighlights(mesh: BIMMesh, request: any) {
-    const {
-      tileData: { highlightData, highlightIds },
-      modelId,
-      material: index,
-    } = request;
-
-    const { geometry } = mesh;
-    const materials = (mesh.material as THREE.Material[]).slice(0, 2);
-    const localMap = new Map<number, number>();
-
-    const materialDefinitions = this._definitions.get(modelId);
-    if (!materialDefinitions) return materials;
-
-    for (let i = 0; i < highlightData.position.length; i++) {
-      const highlightIndex = highlightIds[i];
-      this.processHighlight(
-        localMap,
-        highlightIndex,
-        materialDefinitions,
-        index,
-        request,
-        materials,
-      );
-      const first = highlightData.position[i];
-      const value = highlightData.size[i];
-      const isWhite = value === this.white;
-      const size = isWhite ? Infinity : value;
-      geometry.addGroup(first, size, localMap.get(highlightIds[i])!);
-    }
-
-    return materials;
+  /**
+   * The material a tile draws its samples highlighted with `highlightId` in:
+   * the tile's own material with the highlight merged into it. Undefined
+   * while the model has no material definitions.
+   */
+  getHighlightMaterial(highlightId: number, request: any) {
+    const { modelId, material: index } = request;
+    const definitions = this._definitions.get(modelId);
+    if (!definitions) return undefined;
+    const combined = MaterialUtils.mergeHighlight(
+      definitions[index],
+      definitions[highlightId],
+    );
+    return this.get(combined, request);
   }
 
   getHighlightProps(
@@ -338,24 +327,6 @@ export class MaterialManager {
     modelMaterials.add(id);
   }
 
-  private processHighlight(
-    localMap: Map<number, number>,
-    highlightIndex: any,
-    materialDefinitions: MaterialDefinition[],
-    index: any,
-    request: any,
-    materials: THREE.Material[],
-  ) {
-    if (!localMap.has(highlightIndex)) {
-      const original = materialDefinitions[index];
-      const highlight = materialDefinitions[highlightIndex];
-      const combined = MaterialUtils.mergeHighlight(original, highlight);
-      const material = this.get(combined, request);
-      materials.push(material);
-      localMap.set(highlightIndex, materials.length - 1);
-    }
-  }
-
   private getUniqueMaterial(
     id: number,
     data: MaterialDefinition,
@@ -385,6 +356,7 @@ export class MaterialManager {
           newMaterial.lodOpacity = effective.opacity;
       };
       this.bindOpacityGroup(modelId, data.opacityGroup, apply);
+      this._groupedMaterials.add(newMaterial);
       apply();
     }
     this.list.set(id, newMaterial);

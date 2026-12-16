@@ -305,9 +305,11 @@ export type BIMMesh = THREE.Mesh | LODMesh;
 
 /**
  * How a compacted SHELL tile packs its full index. The GPU index then holds
- * only the visible runs, one after another: packed run `i` holds the
- * full-index slots `[start[i], start[i] + count[i])` at the packed slots
- * from `offset[i]`. Runs follow the full index in order and do not overlap.
+ * only the drawn runs, those of each draw next to each other, so that the
+ * tile needs one group per draw: packed run `i` holds the full-index slots
+ * `[start[i], start[i] + count[i])` at the packed slots from `offset[i]`.
+ * Runs are listed in full-index order and do not overlap; their offsets
+ * follow the order of the draws, not of the full index.
  * It is published as `geometry.userData.compactRuns` while
  * `geometry.userData.compactIndex` is true, as a new object for every new
  * packing. Renderers that draw full-index ranges of a tile, such as the
