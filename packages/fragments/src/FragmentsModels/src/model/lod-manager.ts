@@ -1,14 +1,12 @@
 import * as THREE from "three";
 import { LODGeometry, LODMesh } from "../lod";
 import { LodHelper } from "../lod/lod-helper";
-import { BIMMesh, CurrentLod, MaterialDefinition } from "./model-types";
+import { MaterialDefinition } from "./model-types";
 import { MaterialManager } from "./material-manager";
 import { setOpacityGroupFade, type OpacityGroupFade } from "./opacity-group";
 
 export class LODManager {
   private _materials: MaterialManager;
-  // TODO: Deduplicate with other white values
-  private readonly white = 0xffffffff;
   private readonly _baseTransparency = new WeakMap<LODMesh, boolean>();
   private readonly _opacityBindings = new WeakMap<LODMesh, () => void>();
 
@@ -150,32 +148,18 @@ export class LODManager {
     apply();
   }
 
-  processMesh(mesh: BIMMesh, request: any) {
-    const { geometry } = mesh;
-    const {
-      tileData: { visibilityData },
-      currentLod,
-    } = request;
-    if (currentLod === CurrentLod.WIRES && mesh instanceof LODMesh) {
-      this.updateVisibility(mesh, request.tileData);
-      if (!request.tileData.highlightData) {
-        this._opacityBindings.get(mesh)?.();
-        mesh.material[0].visible = mesh.material[0].lodOpacity > 0;
-        setOpacityGroupFade(mesh.material[0], "none");
-        const transparent =
-          this._baseTransparency.get(mesh) ?? mesh.material[0].lodOpacity < 1;
-        if (mesh.material[0].transparent !== transparent) {
-          mesh.material[0].transparent = transparent;
-          mesh.material[0].needsUpdate = true;
-        }
-      }
-    } else if (visibilityData && visibilityData.position.length > 0) {
-      for (let i = 0; i < visibilityData.position.length; ++i) {
-        const isWhite = visibilityData.size[i] === this.white;
-        const position = visibilityData.position[i];
-        const value = isWhite ? Infinity : visibilityData.size[i];
-        geometry.addGroup(position, value, 0);
-      }
+  processMesh(mesh: LODMesh, request: any) {
+    this.updateVisibility(mesh, request.tileData);
+    if (request.tileData.highlightData) return;
+    this._opacityBindings.get(mesh)?.();
+    const [material] = mesh.material;
+    material.visible = material.lodOpacity > 0;
+    setOpacityGroupFade(material, "none");
+    const transparent =
+      this._baseTransparency.get(mesh) ?? material.lodOpacity < 1;
+    if (material.transparent !== transparent) {
+      material.transparent = transparent;
+      material.needsUpdate = true;
     }
   }
 

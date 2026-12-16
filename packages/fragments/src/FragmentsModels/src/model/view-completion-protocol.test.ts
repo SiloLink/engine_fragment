@@ -47,10 +47,10 @@ function createProtocolHarness() {
 
   function addModel(modelId: string, sampleAmount = 100) {
     const geometry = new BufferGeometry();
-    geometry.setIndex([0, 1, 2, 3, 4, 5]);
+    meshes["setIndex"](geometry, Uint16Array.from([0, 1, 2, 3, 4, 5]));
     geometry.addGroup(0, Infinity, 0);
     const material = new MeshBasicMaterial();
-    const mesh = new Mesh(geometry, material);
+    const mesh = new Mesh(geometry, [material]);
     cleanup.push(() => {
       geometry.dispose();
       material.dispose();
@@ -270,7 +270,7 @@ describe("view completion across the worker protocol", () => {
     // Arrivals are applied without waiting for the worker's final sweep.
     await vi.waitFor(() =>
       expect(geometry.groups).toEqual([
-        { start: 3, count: Infinity, materialIndex: 0 },
+        { start: 3, count: 3, materialIndex: 0 },
       ]),
     );
     expect(resolvedGroups).not.toHaveBeenCalled();
@@ -280,7 +280,7 @@ describe("view completion across the worker protocol", () => {
     const groupsAtCompletion = await completion;
 
     expect(groupsAtCompletion).toEqual([
-      { start: 3, count: Infinity, materialIndex: 0 },
+      { start: 3, count: 3, materialIndex: 0 },
     ]);
     expect(geometry.index).toBe(originalIndex);
     expect(protocol.meshes.requests.arePending).toBe(false);
