@@ -564,7 +564,16 @@ export class FragmentsModel implements IFragmentsModel<true> {
     return this._dataManager.getItemsByQuery(this, params, config);
   }
 
-  // TODO: Fix, this is wrong
+  /**
+   * Retrieves the materials the specified items are drawn with.
+   *
+   * The result has one entry per material, naming the requested items that use
+   * it. An item with several materials is in several entries. An item without
+   * geometry and an unknown local ID are in none. Neither the number nor the
+   * order of the entries follows the request, so match them by local ID.
+   *
+   * @param localIds - An array of local IDs whose materials are requested.
+   */
   async getItemsMaterialDefinition(localIds: number[]) {
     const result = (await this.threads.invoke(
       this.modelId,
